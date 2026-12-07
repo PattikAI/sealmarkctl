@@ -1,0 +1,6 @@
+/target/
+/keys/
+*.ledger
+baseline*.json
+.DS_Store
+Thumbs.db

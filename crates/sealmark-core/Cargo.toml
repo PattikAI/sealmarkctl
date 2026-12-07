@@ -1,0 +1,43 @@
+[package]
+name = "sealmark-core"
+description = "Verification core for SealMark - signed, content-addressed baselines and hash-chained audit ledgers. No network, no filesystem, no async."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sha2 = "0.11"
+sha3 = "0.10"
+blake3 = "1"
+hex = "0.4"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }
+thiserror = "2"
+time = { version = "0.3", default-features = false, features = ["std", "formatting", "parsing"] }
+
+# Triple-suite signature support (classical + lattice PQ + hash-based PQ).
+# Ed25519 (interoperability) + ML-DSA-65 (FIPS 204, lattice) + SLH-DSA-128s (FIPS 205, hash-based).
+# All three crates are pure Rust; none is FIPS 140-3 validated at launch.
+# We keep ml-dsa's default features (alloc/getrandom/pkcs8) and fips205's default features
+# (default-rng) so the public-key encoding paths are stable.
+ml-dsa = "0.1.2"
+fips205 = "0.5"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+
+# OS CSPRNG for the one raw-seed draw we do ourselves (Ed25519 only; the two PQ suites
+# draw their own randomness internally).
+# NOTE: do NOT use `rand` here - the whole point of the core crate is a small dependency
+# surface, and `getrandom` is the minimal primitive.
+getrandom = "0.4"
+# SHA-1 for the V4 fingerprint (0x99 || 2-octet length || body).
+sha1 = "0.10"
+
+# OpenPGP (RFC 9580) verification for binary-document ECDSA signatures, used to
+# verify vendor-signed release artifacts (e.g. the gpg4win release signature).
+# brainpoolP256r1 (GnuPG.org release-signing key curve) is verified with the
+# RustCrypto `ecdsa`/`bp256` crates - pure Rust, permissive licenses.
+ecdsa = { version = "0.17", default-features = false, features = ["algorithm"] }
+bp256 = { version = "0.14", default-features = false, features = ["ecdsa", "arithmetic"] }

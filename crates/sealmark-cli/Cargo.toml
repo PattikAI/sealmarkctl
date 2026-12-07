@@ -1,0 +1,24 @@
+[package]
+name = "sealmark-cli"
+description = "CLI for SealMark - signed, content-addressed baselines and hash-chained audit ledgers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "sealmarkctl"
+path = "src/main.rs"
+
+[dependencies]
+sealmark-core = { path = "../sealmark-core" }
+
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }
+hex = "0.4"
+anyhow = "1"
+
+[dev-dependencies]
+tempfile = "3"

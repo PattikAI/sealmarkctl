@@ -1,0 +1,42 @@
+# cargo-deny configuration for the supply-chain gate.
+#
+# Policy: only permissive, MIT-family licenses are allowed. GPL/AGPL/LGPL
+# (and anything not explicitly listed) fail the build.
+#
+# Run it locally with:
+#
+#     cargo deny check
+#
+# CI runs the same gate (see .github/workflows/ci.yml).
+
+[licenses]
+version = 2
+# Explicitly allow permissive licenses only.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "Unlicense",
+    "Unicode-3.0",
+]
+
+[bans]
+# Duplicate versions of the same crate are a warning, not an error.
+multiple-versions = "warn"
+wildcards = "warn"
+
+[sources]
+# Only crates.io registry sources are permitted; git or path overrides fail.
+unknown-registry = "deny"
+allow-registry = [
+    "https://github.com/rust-lang/crates.io-index",
+]
+
+[advisories]
+version = 2
+# RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend scalar-multiplication
+# bug): inapplicable — we only ever build with the default stable backend on
+# stable Rust, never with `-C target-cpu=native` or AVX-512 target features.
+ignore = ["RUSTSEC-2026-0620"]
+
