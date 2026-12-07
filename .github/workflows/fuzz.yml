@@ -19,8 +19,10 @@ on:
 permissions:
   contents: read
 
+# Manual and scheduled runs get their own group so they never cancel the
+# short run that gates a push.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
