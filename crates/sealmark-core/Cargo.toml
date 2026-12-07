@@ -25,7 +25,7 @@ time = { version = "0.3", default-features = false, features = ["std", "formatti
 # (default-rng) so the public-key encoding paths are stable.
 ml-dsa = "0.1.2"
 fips205 = "0.5"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 
 # OS CSPRNG for the one raw-seed draw we do ourselves (Ed25519 only; the two PQ suites
 # draw their own randomness internally).
