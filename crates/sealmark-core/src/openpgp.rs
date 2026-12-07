@@ -293,9 +293,13 @@ pub fn parse_subpackets(data: &[u8]) -> Result<Vec<Subpacket>> {
     let mut pos = 0;
     while pos < data.len() {
         let (len, prefix_len) = read_subpacket_length(data, pos)?;
+        // The length covers the type octet, so zero is malformed.
+        if len == 0 {
+            return Err(Error::Structure("zero-length subpacket".to_string()));
+        }
         let header_start = pos + prefix_len;
         let body_start = header_start + 1; // skip type octet
-        let end = header_start + len;
+        let end = header_start.saturating_add(len);
         if end > data.len() {
             return Err(Error::Structure(
                 "subpacket body extends past end of data".to_string(),
@@ -1363,6 +1367,22 @@ mod tests {
         let mut data = subpacket(2, &[0x01, 0x02]);
         data.truncate(1); // length prefix claims more than remains
         assert!(parse_subpackets(&data).is_err());
+    }
+
+    // Found by the openpgp fuzz target: a zero length used to slice past the
+    // type octet and panic.
+    #[test]
+    fn parse_subpackets_rejects_zero_length() {
+        assert!(parse_subpackets(&[0x00]).is_err());
+        assert!(parse_subpackets(&[0x00, 0x02, 0x01]).is_err());
+        let mut data = subpacket(2, &[0x01]);
+        data.push(0x00);
+        assert!(parse_subpackets(&data).is_err());
+    }
+
+    #[test]
+    fn parse_subpackets_rejects_huge_length() {
+        assert!(parse_subpackets(&[0xff, 0xff, 0xff, 0xff, 0xff, 0x02]).is_err());
     }
 
     #[test]

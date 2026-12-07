@@ -34,6 +34,9 @@ First public release.
 
 ### Security
 
+- `openpgp verify` rejects zero-length signature subpackets. Before release,
+  fuzzing found that one made the parser panic, which aborts the process in
+  release builds.
 - Minimum `serde_json` is 1.0.157, which fixes RUSTSEC-2026-0649 and a stack
   overflow when parsing untrusted input.
 
