@@ -23,7 +23,7 @@
 //! scope.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use sha1::{Digest as Sha1Digest, Sha1};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};

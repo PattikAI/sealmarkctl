@@ -16,16 +16,15 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use ed25519_dalek::{
-    Signer as EdSigner, SigningKey as EdSigningKey, Verifier as EdVerifier,
-    VerifyingKey as EdVerifyingKey,
+    Signer as _, SigningKey as EdSigningKey, Verifier as _, VerifyingKey as EdVerifyingKey,
 };
 use fips205::{
     slh_dsa_shake_128s,
     traits::{SerDes as SlhSerDes, Signer as SlhSigner, Verifier as SlhVerifier},
 };
 use ml_dsa::{
-    Generate as MlGenerate, Keypair as MlKeypair, MlDsa65, Signer as MlSigner,
-    SigningKey as MlSigningKey, Verifier as MlVerifier, VerifyingKey as MlVerifyingKey,
+    Generate as MlGenerate, Keypair as MlKeypair, MlDsa65, SigningKey as MlSigningKey,
+    VerifyingKey as MlVerifyingKey,
 };
 
 use crate::error::{Error, Result};

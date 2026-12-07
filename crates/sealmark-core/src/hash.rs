@@ -7,8 +7,8 @@
 //!
 //! Government mode swaps BLAKE3 for SHA3-512 (FIPS 202, Gov profile).
 
-use sha2::{Digest as Sha2Digest, Sha256};
-use sha3::{Digest as Sha3Digest, Sha3_512};
+use sha2::{Digest, Sha256};
+use sha3::Sha3_512;
 
 /// 32-byte SHA-256 of the given bytes.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
