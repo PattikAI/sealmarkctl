@@ -1,0 +1,46 @@
+[package]
+name = "sealmark-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1.0.157"
+sealmark-core = { path = "../crates/sealmark-core" }
+
+# Kept out of the main workspace so libfuzzer-sys never enters its lockfile.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ledger"
+path = "fuzz_targets/ledger.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "openpgp"
+path = "fuzz_targets/openpgp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_encoding"
+path = "fuzz_targets/key_encoding.rs"
+test = false
+doc = false
+bench = false

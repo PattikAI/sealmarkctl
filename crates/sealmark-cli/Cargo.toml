@@ -16,7 +16,7 @@ sealmark-core = { path = "../sealmark-core" }
 
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1" }
+serde_json = { version = "1.0.157" }
 hex = "0.4"
 anyhow = "1"
 
