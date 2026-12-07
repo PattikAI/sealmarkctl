@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 sha2 = "0.11"
-sha3 = "0.10"
+sha3 = "0.12"
 blake3 = "1"
 hex = "0.4"
 base64 = "0.22"
