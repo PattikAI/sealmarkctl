@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/PattikAI/sealmarkctl/actions/workflows/ci.yml/badge.svg)](https://github.com/PattikAI/sealmarkctl/actions/workflows/ci.yml)
 [![Checks](https://github.com/PattikAI/sealmarkctl/actions/workflows/check.yml/badge.svg)](https://github.com/PattikAI/sealmarkctl/actions/workflows/check.yml)
+[![Fuzz](https://github.com/PattikAI/sealmarkctl/actions/workflows/fuzz.yml/badge.svg)](https://github.com/PattikAI/sealmarkctl/actions/workflows/fuzz.yml)
 [![CodeQL](https://github.com/PattikAI/sealmarkctl/actions/workflows/codeql.yml/badge.svg)](https://github.com/PattikAI/sealmarkctl/actions/workflows/codeql.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
@@ -415,7 +416,8 @@ and [docs/specs/ledger-v1.md](docs/specs/ledger-v1.md).
 ```text
 crates/sealmark-core/   verification core
 crates/sealmark-cli/    sealmarkctl binary
-docs/                   architecture and format specs
+docs/                   architecture, format specs, standards alignment
+fuzz/                   cargo-fuzz targets and seed corpus
 deny.toml               dependency policy (licenses, advisories, sources)
 ```
 
@@ -424,6 +426,9 @@ deny.toml               dependency policy (licenses, advisories, sources)
 - Files are read whole into memory before hashing. Very large files need a
   future streaming path.
 - Baselines are built on demand. This is not a live file monitor.
+- The crypto profile is not CNSA 2.0 compliant (ML-DSA-65 rather than
+  ML-DSA-87, SLH-DSA rather than LMS/XMSS, SHA-256 and BLAKE3 rather than
+  SHA-384/512). See [docs/STANDARDS.md](docs/STANDARDS.md).
 - The ledger is tamper-evident, not tamper-proof. Someone who can rewrite the
   whole file, including every hash and signature, can forge a consistent
   ledger. External anchoring is not built yet.
@@ -452,10 +457,18 @@ license allowlist ([`deny.toml`](deny.toml)).
 | [`clap`](https://crates.io/crates/clap) | Command-line parsing | MIT OR Apache-2.0 |
 | [`tempfile`](https://crates.io/crates/tempfile) | Tests only | MIT OR Apache-2.0 |
 
-None of the cryptographic crates is FIPS 140-3 validated.
+None of the cryptographic crates is FIPS 140-3 validated, and the v1 formats
+are not NSA CNSA 2.0 compliant. [docs/STANDARDS.md](docs/STANDARDS.md) lists
+exactly where the project stands against NIST and NSA guidance.
+
+The fuzz harnesses in [`fuzz/`](fuzz/) also use
+[`libfuzzer-sys`](https://crates.io/crates/libfuzzer-sys) ((MIT OR Apache-2.0) AND
+NCSA). It is not part of the shipped binary.
 
 ## Contributing, support and security
 
+- [CHANGELOG.md](CHANGELOG.md): release history
+- [docs/STANDARDS.md](docs/STANDARDS.md): NIST post-quantum, CNSA 2.0 and memory-safety status
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to build, test and send changes
 - [SUPPORT.md](SUPPORT.md): where to ask questions
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md): common failures and fixes

@@ -53,7 +53,8 @@ limits below.
   entire file, including every hash and signature, can forge a consistent one.
 - The fingerprint proves key identity, not who held the key.
 - Baselines are taken on demand; there is no continuous monitoring.
-- The cryptographic crates are not FIPS 140-3 validated.
+- The cryptographic crates are not FIPS 140-3 validated, and the v1 formats
+  are not CNSA 2.0 compliant. See [docs/STANDARDS.md](docs/STANDARDS.md).
 
 ## Key handling
 
@@ -69,4 +70,6 @@ limits below.
   sources, and the RustSec advisory database. Any ignored advisory is
   documented in `deny.toml` with its reason.
 - `cargo audit`, CodeQL, zizmor and Dependabot run on this repository.
+- The manifest, ledger, OpenPGP and key-encoding parsers are fuzzed with
+  cargo-fuzz on every change and for 30 minutes per target every week.
 - Release binaries carry GitHub build provenance attestations.

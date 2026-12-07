@@ -36,7 +36,25 @@ The core, CLI and tests build on Windows, Linux and macOS.
    cargo deny check
    ```
 
-5. Open a pull request and fill in the template.
+5. If you touched a parser, fuzz it for a few minutes (see below).
+6. Open a pull request and fill in the template.
+
+## Fuzzing
+
+Fuzz targets live in [`fuzz/`](fuzz/) and use
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz), which needs a nightly
+toolchain and runs best on Linux or macOS:
+
+```sh
+cargo install cargo-fuzz --locked
+cargo +nightly fuzz list
+cargo +nightly fuzz run manifest fuzz/corpus/manifest -- -max_total_time=300
+```
+
+Targets: `manifest`, `ledger`, `openpgp`, `key_encoding`. A crash is saved
+under `fuzz/artifacts/<target>/`; replay it with
+`cargo +nightly fuzz run <target> <file>`, then add a regression test in the
+core crate before fixing it.
 
 ## Ground rules for the code
 
