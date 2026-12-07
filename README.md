@@ -75,7 +75,7 @@ gh attestation verify sealmarkctl-v0.1.0-x86_64-unknown-linux-gnu.tar.gz --repo 
 
 ### From source
 
-Requires Rust 1.87 or newer.
+Requires Rust 1.88 or newer.
 
 ```sh
 cargo install --locked --git https://github.com/PattikAI/sealmarkctl sealmark-cli
