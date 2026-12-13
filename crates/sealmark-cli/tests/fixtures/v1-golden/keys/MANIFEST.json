@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "fingerprint": "9aa1689d34b907bfc019c0e941c36bb35f16d2f95b74ee1e53bbb4d7dfe85206",
+  "created": "2026-12-13T22:07:31.359427647Z",
+  "tool": {
+    "name": "sealmark-cli",
+    "version": "0.1.0"
+  }
+}

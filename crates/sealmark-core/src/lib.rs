@@ -45,7 +45,7 @@ pub mod wire;
 pub use baseline::Baseline;
 pub use canon::{canonical, sort_entries_by_path, to_canonical_string, to_canonical_vec};
 pub use cnsa::{
-    CnsaKeys, CnsaPublicKey, CnsaSignatures, ML_DSA_87_PK_LEN, ML_DSA_87_SEED_LEN,
+    CnsaKeys, CnsaPublicKey, CnsaSignatures, ML_DSA_87, ML_DSA_87_PK_LEN, ML_DSA_87_SEED_LEN,
     ML_DSA_87_SIG_LEN,
 };
 pub use drift::{Drift, DriftReport, MeasuredEntry, diff_entries};

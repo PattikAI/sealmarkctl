@@ -81,12 +81,24 @@ fn make_scope(dir: &Path) -> PathBuf {
     scope
 }
 
-/// Keygen into `<tmp>/keys`; returns the keys path.
+/// Keygen a v1 keyset into `<tmp>/keys`; returns the keys path. Most tests
+/// below pin the v1 wire format, so they ask for it explicitly.
 fn make_keys(tmp: &Path) -> PathBuf {
-    let keys = tmp.join("keys");
+    make_keys_profile(tmp, "keys", "v1")
+}
+
+/// Keygen a keyset of `profile` into `<tmp>/<name>`; returns the keys path.
+fn make_keys_profile(tmp: &Path, name: &str, profile: &str) -> PathBuf {
+    let keys = tmp.join(name);
     success(
         "keygen",
-        &run(&["keygen", "--keys", keys.to_str().unwrap()]),
+        &run(&[
+            "keygen",
+            "--keys",
+            keys.to_str().unwrap(),
+            "--profile",
+            profile,
+        ]),
     );
     keys
 }
@@ -808,7 +820,11 @@ fn openpgp_verify_real_gpg4win_fixture() {
 /// Build a full hermetic fixture: keys + signed manifest + ledger whose
 /// checkpoint binds the manifest root. Returns (keys, scope, manifest, ledger).
 fn build_full_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
-    let keys = make_keys(tmp);
+    build_full_fixture_profile(tmp, "v1")
+}
+
+fn build_full_fixture_profile(tmp: &Path, profile: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let keys = make_keys_profile(tmp, "keys", profile);
     let scope = make_scope(tmp);
     let manifest = tmp.join("baseline.json");
 
@@ -1038,5 +1054,467 @@ fn usage_error_path_without_manifest_exits_with_2() {
         Some(2),
         "expected exit 2 (usage), stdout: {}",
         out.stdout
+    );
+}
+
+// ---- CNSA 2.0 profile (schema 2) --------------------------------------------
+
+/// The `--json` envelope: the last JSON line on stdout.
+fn envelope(out: &RunOutput) -> serde_json::Value {
+    let line = out
+        .stdout
+        .lines()
+        .rfind(|l| l.trim_start().starts_with('{'))
+        .expect("JSON envelope line");
+    serde_json::from_str(line).unwrap()
+}
+
+fn read_json(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn build_baseline(scope: &Path, keys: &Path, out: &Path) -> RunOutput {
+    run(&[
+        "baseline",
+        "build",
+        "--path",
+        scope.to_str().unwrap(),
+        "--keys",
+        keys.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ])
+}
+
+fn verify_baseline(manifest: &Path, keys: &Path) -> RunOutput {
+    run(&[
+        "baseline",
+        "verify",
+        "--in",
+        manifest.to_str().unwrap(),
+        "--keys",
+        keys.to_str().unwrap(),
+    ])
+}
+
+fn verify_ledger(ledger: &Path, keys: &Path) -> RunOutput {
+    run(&[
+        "ledger",
+        "verify",
+        "--ledger",
+        ledger.to_str().unwrap(),
+        "--keys",
+        keys.to_str().unwrap(),
+    ])
+}
+
+#[test]
+fn keygen_defaults_to_cnsa2() {
+    let tmp = TmpDir::new("keygen-cnsa2");
+    let keys = tmp.0.join("keys");
+    success(
+        "keygen",
+        &run(&["keygen", "--keys", keys.to_str().unwrap()]),
+    );
+
+    for file in ["ml-dsa-87.key", "ml-dsa-87.pub", "MANIFEST.json"] {
+        assert!(keys.join(file).is_file(), "missing {file}");
+    }
+    for file in ["ed25519.key", "ml-dsa.key", "slh-dsa.key"] {
+        assert!(!keys.join(file).exists(), "unexpected {file}");
+    }
+
+    let manifest = read_json(&keys.join("MANIFEST.json"));
+    assert_eq!(manifest["schema"], 2);
+    assert!(is_lower_hex(manifest["fingerprint"].as_str().unwrap(), 96));
+
+    let pubfile = read_json(&keys.join("ml-dsa-87.pub"));
+    assert_eq!(pubfile["schema"], 2);
+    assert_eq!(pubfile["algorithm"], "ml-dsa-87");
+}
+
+#[test]
+fn keygen_refuses_a_directory_that_holds_keys() {
+    let tmp = TmpDir::new("keygen-refuse");
+    let keys = make_keys_profile(&tmp.0, "keys", "cnsa2");
+    let before = fs::read_to_string(keys.join("ml-dsa-87.key")).unwrap();
+
+    for profile in ["cnsa2", "v1"] {
+        let out = run(&[
+            "keygen",
+            "--keys",
+            keys.to_str().unwrap(),
+            "--profile",
+            profile,
+        ]);
+        failure("keygen over existing keys", &out);
+        assert!(out.stderr.contains("already holds keys"), "{}", out.stderr);
+    }
+    assert_eq!(
+        before,
+        fs::read_to_string(keys.join("ml-dsa-87.key")).unwrap()
+    );
+}
+
+#[test]
+fn keygen_rejects_an_unknown_profile() {
+    let tmp = TmpDir::new("keygen-unknown");
+    let keys = tmp.0.join("keys");
+    let out = run(&[
+        "keygen",
+        "--keys",
+        keys.to_str().unwrap(),
+        "--profile",
+        "cnsa3",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", out.stderr);
+    assert!(!keys.exists());
+}
+
+#[test]
+fn cnsa2_baseline_uses_sha384_and_ml_dsa_87() {
+    let tmp = TmpDir::new("cnsa2-baseline");
+    let keys = make_keys_profile(&tmp.0, "keys", "cnsa2");
+    let scope = make_scope(&tmp.0);
+    let manifest = tmp.0.join("baseline.json");
+
+    let out = build_baseline(&scope, &keys, &manifest);
+    success("cnsa2 baseline build", &out);
+    assert!(out.stdout.contains("cnsa2"), "stdout:\n{}", out.stdout);
+
+    let parsed = read_json(&manifest);
+    assert_eq!(parsed["schema"], 2);
+    assert!(is_lower_hex(parsed["root"].as_str().unwrap(), 96));
+    assert!(is_lower_hex(parsed["fingerprint"].as_str().unwrap(), 96));
+    assert!(parsed["signatures"]["ml-dsa-87"].is_string());
+    assert_eq!(parsed["signatures"].as_object().unwrap().len(), 1);
+    for entry in parsed["entries"].as_array().unwrap() {
+        assert!(is_lower_hex(entry["sha384"].as_str().unwrap(), 96));
+        assert!(entry.get("sha256").is_none());
+        assert!(entry.get("blake3").is_none());
+    }
+
+    let out = verify_baseline(&manifest, &keys);
+    success("cnsa2 baseline verify", &out);
+
+    let out = run(&[
+        "--json",
+        "baseline",
+        "verify",
+        "--in",
+        manifest.to_str().unwrap(),
+        "--keys",
+        keys.to_str().unwrap(),
+        "--path",
+        scope.to_str().unwrap(),
+    ]);
+    success("cnsa2 baseline verify --path", &out);
+    let env = envelope(&out);
+    assert_eq!(env["data"]["profile"], "cnsa2");
+    assert_eq!(env["data"]["schema"], 2);
+    assert_eq!(env["data"]["check"]["matched"], 3);
+}
+
+#[test]
+fn cnsa2_baseline_catches_tampering_and_drift() {
+    let tmp = TmpDir::new("cnsa2-tamper");
+    let keys = make_keys_profile(&tmp.0, "keys", "cnsa2");
+    let scope = make_scope(&tmp.0);
+    let manifest = tmp.0.join("baseline.json");
+    success(
+        "cnsa2 baseline build",
+        &build_baseline(&scope, &keys, &manifest),
+    );
+
+    // Drift: change a file in the scope.
+    fs::write(scope.join("notes.txt"), b"alpha\nbeta\ngamma\n").unwrap();
+    let out = run(&[
+        "baseline",
+        "verify",
+        "--in",
+        manifest.to_str().unwrap(),
+        "--keys",
+        keys.to_str().unwrap(),
+        "--path",
+        scope.to_str().unwrap(),
+    ]);
+    failure("cnsa2 drift", &out);
+    assert!(out.stdout.contains("sha384 changed"), "{}", out.stdout);
+
+    // Tamper: rewrite a stored hash so the root no longer matches.
+    let mut parsed = read_json(&manifest);
+    parsed["entries"][0]["sha384"] = serde_json::json!("00".repeat(48));
+    let tampered = tmp.0.join("tampered.json");
+    fs::write(&tampered, serde_json::to_string_pretty(&parsed).unwrap()).unwrap();
+    failure(
+        "cnsa2 tampered manifest",
+        &verify_baseline(&tampered, &keys),
+    );
+
+    // A second CNSA keyset must not verify it.
+    let other = make_keys_profile(&tmp.0, "other-keys", "cnsa2");
+    failure("cnsa2 unrelated keys", &verify_baseline(&manifest, &other));
+}
+
+#[test]
+fn cnsa2_ledger_lifecycle() {
+    let tmp = TmpDir::new("cnsa2-ledger");
+    let keys = make_keys_profile(&tmp.0, "keys", "cnsa2");
+    let ledger = tmp.0.join("audit.ledger");
+
+    let out = run(&[
+        "ledger",
+        "init",
+        "--ledger",
+        ledger.to_str().unwrap(),
+        "--keys",
+        keys.to_str().unwrap(),
+        "--id",
+        "cnsa2-test",
+    ]);
+    success("cnsa2 ledger init", &out);
+
+    success(
+        "cnsa2 ledger append",
+        &run(&[
+            "ledger",
+            "append",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--keys",
+            keys.to_str().unwrap(),
+            "--subject",
+            "deploy",
+        ]),
+    );
+
+    // A v1-width (64 hex) baseline root does not fit a CNSA chain.
+    let out = run(&[
+        "ledger",
+        "checkpoint",
+        "--ledger",
+        ledger.to_str().unwrap(),
+        "--keys",
+        keys.to_str().unwrap(),
+        "--subject",
+        "short root",
+        "--baseline-root",
+        &"ab".repeat(32),
+    ]);
+    failure("cnsa2 checkpoint with a 32-byte root", &out);
+
+    success(
+        "cnsa2 ledger checkpoint",
+        &run(&[
+            "ledger",
+            "checkpoint",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--keys",
+            keys.to_str().unwrap(),
+            "--subject",
+            "approved",
+            "--baseline-root",
+            &"ab".repeat(48),
+        ]),
+    );
+
+    let body = fs::read_to_string(&ledger).unwrap();
+    let records: Vec<serde_json::Value> = body
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(records.len(), 3);
+    for r in &records {
+        assert_eq!(r["schema"], 2);
+        assert!(is_lower_hex(r["hash"].as_str().unwrap(), 96));
+        assert!(is_lower_hex(r["prev"].as_str().unwrap(), 96));
+    }
+    assert!(records[2]["signatures"]["ml-dsa-87"].is_string());
+
+    let out = run(&[
+        "--json",
+        "ledger",
+        "verify",
+        "--ledger",
+        ledger.to_str().unwrap(),
+        "--keys",
+        keys.to_str().unwrap(),
+    ]);
+    success("cnsa2 ledger verify", &out);
+    let env = envelope(&out);
+    assert_eq!(env["data"]["records"], 3);
+    assert_eq!(env["data"]["profile"], "cnsa2");
+}
+
+#[test]
+fn profiles_never_cross_verify() {
+    let tmp = TmpDir::new("cross-profile");
+    let v1 = make_keys_profile(&tmp.0, "v1-keys", "v1");
+    let cnsa = make_keys_profile(&tmp.0, "cnsa-keys", "cnsa2");
+    let scope = make_scope(&tmp.0);
+
+    let v1_manifest = tmp.0.join("v1.json");
+    let cnsa_manifest = tmp.0.join("cnsa.json");
+    success("v1 build", &build_baseline(&scope, &v1, &v1_manifest));
+    success("cnsa build", &build_baseline(&scope, &cnsa, &cnsa_manifest));
+
+    let out = verify_baseline(&v1_manifest, &cnsa);
+    failure("v1 manifest, cnsa keys", &out);
+    assert!(out.stderr.contains("profile"), "stderr: {}", out.stderr);
+    let out = verify_baseline(&cnsa_manifest, &v1);
+    failure("cnsa manifest, v1 keys", &out);
+    assert!(out.stderr.contains("profile"), "stderr: {}", out.stderr);
+
+    for (name, keys, other) in [("v1", &v1, &cnsa), ("cnsa", &cnsa, &v1)] {
+        let ledger = tmp.0.join(format!("{name}.ledger"));
+        success(
+            "ledger init",
+            &run(&[
+                "ledger",
+                "init",
+                "--ledger",
+                ledger.to_str().unwrap(),
+                "--keys",
+                keys.to_str().unwrap(),
+                "--id",
+                name,
+            ]),
+        );
+        let out = verify_ledger(&ledger, other);
+        failure("ledger with the other profile's keys", &out);
+        assert!(out.stderr.contains("profile"), "stderr: {}", out.stderr);
+    }
+}
+
+#[test]
+fn keys_dir_with_two_profiles_is_refused() {
+    let tmp = TmpDir::new("mixed-keys");
+    let v1 = make_keys_profile(&tmp.0, "v1-keys", "v1");
+    let cnsa = make_keys_profile(&tmp.0, "cnsa-keys", "cnsa2");
+
+    let mixed = tmp.0.join("mixed");
+    fs::create_dir_all(&mixed).unwrap();
+    for name in ["ed25519.pub", "ml-dsa.pub", "slh-dsa.pub"] {
+        fs::copy(v1.join(name), mixed.join(name)).unwrap();
+    }
+    fs::copy(cnsa.join("ml-dsa-87.pub"), mixed.join("ml-dsa-87.pub")).unwrap();
+
+    let out = run(&["baseline", "fingerprint", "--keys", mixed.to_str().unwrap()]);
+    failure("mixed keys dir", &out);
+    assert!(
+        out.stderr.contains("more than one profile"),
+        "stderr: {}",
+        out.stderr
+    );
+}
+
+#[test]
+fn doctor_cnsa2_fixture_passes_and_catches_binding_mismatch() {
+    let tmp = TmpDir::new("doctor-cnsa2");
+    let (keys, scope, manifest, ledger) = build_full_fixture_profile(&tmp.0, "cnsa2");
+
+    let args = doctor_args(&keys, Some(&manifest), Some(&ledger), Some(&scope));
+    let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = run(&args);
+    success("doctor cnsa2", &out);
+    assert!(
+        out.stdout.contains("fingerprints agree"),
+        "stdout:\n{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("profile cnsa2"), "{}", out.stdout);
+
+    // Verifier side: public key + MANIFEST.json only.
+    let verifier = tmp.0.join("verifier-keys");
+    fs::create_dir_all(&verifier).unwrap();
+    for name in ["ml-dsa-87.pub", "MANIFEST.json"] {
+        fs::copy(keys.join(name), verifier.join(name)).unwrap();
+    }
+    let args = doctor_args(&verifier, Some(&manifest), Some(&ledger), None);
+    let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = run(&args);
+    success("doctor cnsa2 verifier-side", &out);
+    assert!(out.stdout.contains("verifier-side"), "{}", out.stdout);
+
+    let wrong_root = "11".repeat(48);
+    success(
+        "cnsa2 checkpoint (mismatch)",
+        &run(&[
+            "ledger",
+            "checkpoint",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--keys",
+            keys.to_str().unwrap(),
+            "--subject",
+            "wrong binding",
+            "--baseline-root",
+            &wrong_root,
+        ]),
+    );
+    let args = doctor_args(&keys, Some(&manifest), Some(&ledger), None);
+    let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = run(&args);
+    failure("cnsa2 binding mismatch", &out);
+    assert!(out.stdout.contains(&wrong_root), "{}", out.stdout);
+}
+
+// ---- v1 compatibility -------------------------------------------------------
+
+/// Public keys, a signed manifest and a three-record ledger written by
+/// sealmarkctl 0.1.0 before the CNSA 2.0 profile existed. They must keep
+/// verifying, byte for byte, in every later release.
+fn golden_v1() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1-golden")
+}
+
+#[test]
+fn golden_v1_artifacts_still_verify() {
+    let dir = golden_v1();
+    let keys = dir.join("keys");
+
+    let out = verify_baseline(&dir.join("baseline.json"), &keys);
+    success("golden v1 manifest", &out);
+    assert!(out.stdout.contains("v1 (schema 1)"), "{}", out.stdout);
+
+    let out = verify_ledger(&dir.join("audit.ledger"), &keys);
+    success("golden v1 ledger", &out);
+    assert!(out.stdout.contains("3 records"), "{}", out.stdout);
+
+    let args = doctor_args(
+        &keys,
+        Some(&dir.join("baseline.json")),
+        Some(&dir.join("audit.ledger")),
+        None,
+    );
+    let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = run(&args);
+    success("golden v1 doctor", &out);
+    assert!(
+        out.stdout.contains("every bound checkpoint matches"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn golden_v1_artifacts_do_not_verify_under_cnsa2_keys() {
+    let tmp = TmpDir::new("golden-cross");
+    let cnsa = make_keys_profile(&tmp.0, "keys", "cnsa2");
+    let dir = golden_v1();
+    failure(
+        "golden manifest, cnsa keys",
+        &verify_baseline(&dir.join("baseline.json"), &cnsa),
+    );
+    failure(
+        "golden ledger, cnsa keys",
+        &verify_ledger(&dir.join("audit.ledger"), &cnsa),
     );
 }
