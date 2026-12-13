@@ -72,7 +72,7 @@ attestations:
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify sealmarkctl-v0.1.0-x86_64-unknown-linux-gnu.tar.gz --repo PattikAI/sealmarkctl
+gh attestation verify sealmarkctl-v0.2.0-x86_64-unknown-linux-gnu.tar.gz --repo PattikAI/sealmarkctl
 ```
 
 ### From source

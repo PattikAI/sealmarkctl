@@ -7,6 +7,8 @@ formats are versioned separately in [`docs/specs/`](docs/specs/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
 ### Added
 
 - CNSA 2.0 profile (`cnsa2`): ML-DSA-87 signatures and SHA-384 for every
@@ -72,5 +74,6 @@ First public release.
 - Minimum `serde_json` is 1.0.157, which fixes RUSTSEC-2026-0649 and a stack
   overflow when parsing untrusted input.
 
-[Unreleased]: https://github.com/PattikAI/sealmarkctl/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/PattikAI/sealmarkctl/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/PattikAI/sealmarkctl/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/PattikAI/sealmarkctl/releases/tag/v0.1.0
