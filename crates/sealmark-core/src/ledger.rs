@@ -38,6 +38,7 @@ use serde_json::Value;
 use crate::canon::canonical;
 use crate::error::{Error, Result};
 use crate::hash;
+use crate::validate;
 use crate::signature::{SuiteKeys, SuitePublicKeys};
 use crate::wire::Signatures;
 
@@ -154,7 +155,7 @@ fn validate_payload(record: &LedgerRecord) -> Result<()> {
                 return Err(Error::Structure("payload.ledger_id: empty".into()));
             }
             let fp = get_str("signer_fingerprint")?;
-            validate_hex(fp, 32, "payload.signer_fingerprint")?;
+            validate::lower_hex(fp, 32, "payload.signer_fingerprint")?;
         }
         LedgerKind::Event => {
             let allowed = ["subject", "detail"];
@@ -187,7 +188,7 @@ fn validate_payload(record: &LedgerRecord) -> Result<()> {
             get_str("detail")?;
             match obj.get("baseline_root") {
                 Some(Value::Null) => {}
-                Some(Value::String(s)) => validate_hex(s, 32, "payload.baseline_root")?,
+                Some(Value::String(s)) => validate::lower_hex(s, 32, "payload.baseline_root")?,
                 Some(_) => {
                     return Err(Error::Structure(
                         "payload.baseline_root: must be null or a hex string".into(),
@@ -205,39 +206,11 @@ fn validate_payload(record: &LedgerRecord) -> Result<()> {
     Ok(())
 }
 
-/// Validate a lowercase hex string of `expected_len` bytes.
-fn validate_hex(s: &str, expected_len: usize, field: &str) -> Result<()> {
-    if s.len() != expected_len * 2 {
-        return Err(Error::Structure(format!(
-            "{field}: expected {} hex chars, got {}",
-            expected_len * 2,
-            s.len()
-        )));
-    }
-    if !s
-        .bytes()
-        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
-        return Err(Error::Structure(format!(
-            "{field}: expected lowercase hex, got {s:?}"
-        )));
-    }
-    Ok(())
-}
-
 impl LedgerRecord {
     /// Build the genesis record (seq 0).
     pub fn genesis(ledger_id: &str, time: &str, keys: &SuiteKeys) -> Result<Self> {
-        if ledger_id.is_empty() {
-            return Err(Error::Structure("ledger_id: empty".into()));
-        }
-        if ledger_id.len() > 255 {
-            return Err(Error::Structure(format!(
-                "ledger_id: too long ({} chars, max 255)",
-                ledger_id.len()
-            )));
-        }
-        validate_rfc3339(time, "time")?;
+        validate::label(ledger_id, "ledger_id")?;
+        validate::rfc3339_utc(time, "time")?;
 
         let fingerprint = keys.public_keys()?.fingerprint();
         let payload = serde_json::json!({
@@ -272,7 +245,7 @@ impl LedgerRecord {
         if subject.is_empty() {
             return Err(Error::Structure("subject: empty".into()));
         }
-        validate_rfc3339(time, "time")?;
+        validate::rfc3339_utc(time, "time")?;
 
         let seq = next_seq(prev)?;
         let payload = serde_json::json!({
@@ -310,9 +283,9 @@ impl LedgerRecord {
         if subject.is_empty() {
             return Err(Error::Structure("subject: empty".into()));
         }
-        validate_rfc3339(time, "time")?;
+        validate::rfc3339_utc(time, "time")?;
         if let Some(root) = baseline_root {
-            validate_hex(root, 32, "baseline_root")?;
+            validate::lower_hex(root, 32, "baseline_root")?;
         }
 
         let seq = next_seq(prev)?;
@@ -372,9 +345,9 @@ impl LedgerRecord {
                 self.r#type
             )));
         }
-        validate_rfc3339(&self.time, "time")?;
-        validate_hex(&self.prev, 32, "prev")?;
-        validate_hex(&self.hash, 32, "hash")?;
+        validate::rfc3339_utc(&self.time, "time")?;
+        validate::lower_hex(&self.prev, 32, "prev")?;
+        validate::lower_hex(&self.hash, 32, "hash")?;
 
         // kind/seq invariants.
         match self.kind {
@@ -474,19 +447,6 @@ fn next_seq(prev: &LedgerRecord) -> Result<u64> {
     prev.seq
         .checked_add(1)
         .ok_or_else(|| Error::Ledger(format!("sequence overflow at seq {}", prev.seq)))
-}
-
-fn validate_rfc3339(s: &str, field: &str) -> Result<()> {
-    use time::format_description::well_known::Rfc3339;
-    let parsed = time::OffsetDateTime::parse(s, &Rfc3339)
-        .map_err(|e| Error::Structure(format!("{field}: bad RFC 3339 time {s:?}: {e}")))?;
-    if parsed.offset() != time::UtcOffset::UTC {
-        return Err(Error::Structure(format!(
-            "{field}: not UTC: {s:?} (offset {})",
-            parsed.offset()
-        )));
-    }
-    Ok(())
 }
 
 /// Verify the entire chain from a JSONL text. Returns the parsed records on

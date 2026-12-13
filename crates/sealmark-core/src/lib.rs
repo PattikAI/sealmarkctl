@@ -30,6 +30,7 @@ pub mod manifest;
 pub mod openpgp;
 pub mod signature;
 pub mod time;
+mod validate;
 
 #[doc(hidden)]
 pub mod testkit;
