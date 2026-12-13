@@ -316,7 +316,7 @@ fn ledger_record_mutations_fail_verification() {
 
     // Mutate a signature char in the checkpoint (sig must fail).
     let mut tampered = original.clone();
-    if let Some(s) = &mut tampered[2].signatures {
+    if let Some(crate::wire::SignatureBlock::V1(s)) = &mut tampered[2].signatures {
         let mut chars: Vec<char> = s.ed25519.chars().collect();
         if let Some(c) = chars.last_mut() {
             *c = if *c == 'A' { 'B' } else { 'A' };

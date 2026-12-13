@@ -31,6 +31,15 @@
 //! The hash commits to the record content (schema, type, seq, time, kind,
 //! payload, prev) but NOT to `hash` or `signatures` — the signatures are
 //! evidence over the stored hash, not part of the chain.
+//!
+//! The `schema` number picks the [`Profile`] for the whole chain:
+//!
+//! * schema 1: SHA-256 record hashes, triple-suite signatures
+//!   (`docs/specs/ledger-v1.md`).
+//! * schema 2 (CNSA 2.0): SHA-384 record hashes, ML-DSA-87 signatures, and
+//!   48-byte fingerprints and baseline roots (`docs/specs/ledger-v2.md`).
+//!
+//! A chain never mixes profiles: every record must carry the genesis schema.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,18 +47,40 @@ use serde_json::Value;
 use crate::canon::canonical;
 use crate::error::{Error, Result};
 use crate::hash;
+use crate::keyset::{PinnedRef, SignerRef};
+use crate::profile::Profile;
 use crate::validate;
-use crate::signature::{SuiteKeys, SuitePublicKeys};
-use crate::wire::Signatures;
+use crate::wire::SignatureBlock;
 
-/// Ledger schema version understood by this crate.
+/// Schema number of the v1 ledger format. Schema 2 is [`Profile::Cnsa2`].
 pub const SCHEMA: u32 = 1;
 
 /// Ledger JSON `type` value.
 pub const TYPE: &str = "ledger";
 
-/// The 64-zero-padded `prev` of the genesis record.
+/// The 64-zero-padded `prev` of a v1 genesis record (see [`genesis_prev`]).
 pub const GENESIS_PREV: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Byte length of record hashes, fingerprints and baseline roots in a profile.
+pub fn digest_len(profile: Profile) -> usize {
+    match profile {
+        Profile::V1 => 32,
+        Profile::Cnsa2 => hash::SHA384_LEN,
+    }
+}
+
+/// The all-zero `prev` of a genesis record in a profile.
+pub fn genesis_prev(profile: Profile) -> String {
+    "0".repeat(digest_len(profile) * 2)
+}
+
+/// Hash canonical record content with the profile's record hash.
+fn record_digest(profile: Profile, content: &[u8]) -> Vec<u8> {
+    match profile {
+        Profile::V1 => hash::sha256(content).to_vec(),
+        Profile::Cnsa2 => hash::sha384(content).to_vec(),
+    }
+}
 
 /// Ledger record `kind` values.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -74,7 +105,7 @@ impl LedgerKind {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LedgerRecord {
-    /// Schema version (must be 1).
+    /// Schema version: 1 (v1) or 2 (CNSA 2.0).
     pub schema: u32,
     /// Record type (must be `"ledger"`).
     #[serde(rename = "type")]
@@ -91,16 +122,16 @@ pub struct LedgerRecord {
     /// * checkpoint: `{subject, detail, baseline_root}` (`baseline_root` is
     ///   `null` or a 64-hex string)
     pub payload: Value,
-    /// SHA-256 of the previous record's stored hash (64 zeros for seq 0).
+    /// The previous record's stored hash (all zeros for seq 0).
     pub prev: String,
-    /// SHA-256 of the canonical record content (minus `hash` and `signatures`),
-    /// lowercase hex (64 chars).
+    /// Hash of the canonical record content (minus `hash` and `signatures`),
+    /// lowercase hex: SHA-256 in schema 1, SHA-384 in schema 2.
     pub hash: String,
-    /// Triple-suite signatures over the raw 32-byte stored hash.
+    /// Signatures over the raw stored hash bytes, in the profile's suites.
     ///
     /// Present on genesis and checkpoint records; absent on events.
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub signatures: Option<Signatures>,
+    pub signatures: Option<SignatureBlock>,
 }
 
 /// The record content as a canonical JSON value (everything except `hash`
@@ -117,15 +148,17 @@ fn content_value(record: &LedgerRecord) -> Value {
     ])
 }
 
-/// Compute the SHA-256 (raw bytes) of the canonical record content.
-fn content_hash(record: &LedgerRecord) -> [u8; 32] {
+/// Hash (raw bytes) of the canonical record content, in the record's profile.
+fn content_hash(record: &LedgerRecord) -> Result<Vec<u8>> {
     use crate::canon::to_canonical_vec;
+    let profile = Profile::from_schema(record.schema)?;
     let content = content_value(record);
-    hash::sha256(&to_canonical_vec(&content))
+    Ok(record_digest(profile, &to_canonical_vec(&content)))
 }
 
 /// Validate the payload against its declared kind.
-fn validate_payload(record: &LedgerRecord) -> Result<()> {
+fn validate_payload(record: &LedgerRecord, profile: Profile) -> Result<()> {
+    let len = digest_len(profile);
     let obj = record
         .payload
         .as_object()
@@ -155,7 +188,7 @@ fn validate_payload(record: &LedgerRecord) -> Result<()> {
                 return Err(Error::Structure("payload.ledger_id: empty".into()));
             }
             let fp = get_str("signer_fingerprint")?;
-            validate::lower_hex(fp, 32, "payload.signer_fingerprint")?;
+            validate::lower_hex(fp, len, "payload.signer_fingerprint")?;
         }
         LedgerKind::Event => {
             let allowed = ["subject", "detail"];
@@ -188,7 +221,7 @@ fn validate_payload(record: &LedgerRecord) -> Result<()> {
             get_str("detail")?;
             match obj.get("baseline_root") {
                 Some(Value::Null) => {}
-                Some(Value::String(s)) => validate::lower_hex(s, 32, "payload.baseline_root")?,
+                Some(Value::String(s)) => validate::lower_hex(s, len, "payload.baseline_root")?,
                 Some(_) => {
                     return Err(Error::Structure(
                         "payload.baseline_root: must be null or a hex string".into(),
@@ -208,34 +241,42 @@ fn validate_payload(record: &LedgerRecord) -> Result<()> {
 
 impl LedgerRecord {
     /// Build the genesis record (seq 0).
-    pub fn genesis(ledger_id: &str, time: &str, keys: &SuiteKeys) -> Result<Self> {
+    ///
+    /// The keys pick the chain's profile: v1 keys start a schema 1 ledger,
+    /// CNSA 2.0 keys a schema 2 ledger.
+    pub fn genesis<'a>(
+        ledger_id: &str,
+        time: &str,
+        keys: impl Into<SignerRef<'a>>,
+    ) -> Result<Self> {
+        let keys = keys.into();
+        let profile = keys.profile();
         validate::label(ledger_id, "ledger_id")?;
         validate::rfc3339_utc(time, "time")?;
 
-        let fingerprint = keys.public_keys()?.fingerprint();
+        let fingerprint = keys.fingerprint()?;
         let payload = serde_json::json!({
             "ledger_id": ledger_id,
             "signer_fingerprint": fingerprint,
         });
 
         let mut record = Self {
-            schema: SCHEMA,
+            schema: profile.schema(),
             r#type: TYPE.to_string(),
             seq: 0,
             time: time.to_string(),
             kind: LedgerKind::Genesis,
             payload,
-            prev: GENESIS_PREV.to_string(),
+            prev: genesis_prev(profile),
             hash: String::new(),
             signatures: None,
         };
 
-        let hash_bytes = content_hash(&record);
-        record.hash = hex::encode(hash_bytes);
+        let hash_bytes = content_hash(&record)?;
+        record.hash = hex::encode(&hash_bytes);
 
         // Sign the raw stored hash bytes (the same bytes all signed records cover).
-        let sigs = keys.sign(&hash_bytes)?;
-        record.signatures = Some(Signatures::from_raw(&sigs));
+        record.signatures = Some(keys.sign(&hash_bytes)?);
 
         Ok(record)
     }
@@ -254,7 +295,7 @@ impl LedgerRecord {
         });
 
         let mut record = Self {
-            schema: SCHEMA,
+            schema: prev.schema,
             r#type: TYPE.to_string(),
             seq,
             time: time.to_string(),
@@ -265,27 +306,32 @@ impl LedgerRecord {
             signatures: None,
         };
 
-        let hash_bytes = content_hash(&record);
-        record.hash = hex::encode(hash_bytes);
+        record.hash = hex::encode(content_hash(&record)?);
 
         Ok(record)
     }
 
     /// Build a signed checkpoint record linked to `prev`.
-    pub fn checkpoint(
+    ///
+    /// The keys must be of the chain's profile, and `baseline_root` (when
+    /// given) must be a root of that profile's width.
+    pub fn checkpoint<'a>(
         prev: &LedgerRecord,
         time: &str,
         subject: &str,
         detail: &str,
         baseline_root: Option<&str>,
-        keys: &SuiteKeys,
+        keys: impl Into<SignerRef<'a>>,
     ) -> Result<Self> {
+        let keys = keys.into();
+        let profile = Profile::from_schema(prev.schema)?;
+        keys.profile().expect(profile, "ledger")?;
         if subject.is_empty() {
             return Err(Error::Structure("subject: empty".into()));
         }
         validate::rfc3339_utc(time, "time")?;
         if let Some(root) = baseline_root {
-            validate::lower_hex(root, 32, "baseline_root")?;
+            validate::lower_hex(root, digest_len(profile), "baseline_root")?;
         }
 
         let seq = next_seq(prev)?;
@@ -296,7 +342,7 @@ impl LedgerRecord {
         });
 
         let mut record = Self {
-            schema: SCHEMA,
+            schema: prev.schema,
             r#type: TYPE.to_string(),
             seq,
             time: time.to_string(),
@@ -307,36 +353,41 @@ impl LedgerRecord {
             signatures: None,
         };
 
-        let hash_bytes = content_hash(&record);
-        record.hash = hex::encode(hash_bytes);
-
-        let sigs = keys.sign(&hash_bytes)?;
-        record.signatures = Some(Signatures::from_raw(&sigs));
+        let hash_bytes = content_hash(&record)?;
+        record.hash = hex::encode(&hash_bytes);
+        record.signatures = Some(keys.sign(&hash_bytes)?);
 
         Ok(record)
     }
 
     /// The record's stored hash as raw bytes.
-    pub fn stored_hash_bytes(&self) -> Result<[u8; 32]> {
+    pub fn stored_hash_bytes(&self) -> Result<Vec<u8>> {
+        let len = digest_len(self.profile()?);
         let bytes = hex::decode(&self.hash).map_err(|e| Error::Decoding(format!("hash: {e}")))?;
-        let mut arr = [0u8; 32];
-        if bytes.len() != 32 {
+        if bytes.len() != len {
             return Err(Error::Structure(format!(
-                "hash: expected 32 bytes, got {}",
+                "hash: expected {len} bytes, got {}",
                 bytes.len()
             )));
         }
-        arr.copy_from_slice(&bytes);
-        Ok(arr)
+        Ok(bytes)
+    }
+
+    /// The profile named by this record's `schema`.
+    pub fn profile(&self) -> Result<Profile> {
+        Profile::from_schema(self.schema)
     }
 
     /// Verify this record's internal integrity: schema/type, payload shape,
     /// time, root linkage to previous record (given), hash recomputation.
     pub fn verify_record(&self, prev: Option<&LedgerRecord>) -> Result<()> {
-        if self.schema != SCHEMA {
-            return Err(Error::Structure(format!(
-                "schema: expected {}, got {}",
-                SCHEMA, self.schema
+        let profile = self.profile()?;
+        if let Some(p) = prev
+            && p.schema != self.schema
+        {
+            return Err(Error::Ledger(format!(
+                "seq {}: schema {} differs from the chain's schema {}",
+                self.seq, self.schema, p.schema
             )));
         }
         if self.r#type != TYPE {
@@ -346,8 +397,17 @@ impl LedgerRecord {
             )));
         }
         validate::rfc3339_utc(&self.time, "time")?;
-        validate::lower_hex(&self.prev, 32, "prev")?;
-        validate::lower_hex(&self.hash, 32, "hash")?;
+        validate::lower_hex(&self.prev, digest_len(profile), "prev")?;
+        validate::lower_hex(&self.hash, digest_len(profile), "hash")?;
+        if let Some(sigs) = &self.signatures
+            && sigs.profile() != profile
+        {
+            return Err(Error::Structure(format!(
+                "signatures: profile {} block on a schema {} record",
+                sigs.profile(),
+                self.schema
+            )));
+        }
 
         // kind/seq invariants.
         match self.kind {
@@ -358,9 +418,9 @@ impl LedgerRecord {
                         self.seq
                     )));
                 }
-                if self.prev != GENESIS_PREV {
+                if self.prev != genesis_prev(profile) {
                     return Err(Error::Structure(
-                        "genesis record must have 64-zero prev".into(),
+                        "genesis record must have an all-zero prev".into(),
                     ));
                 }
                 if self.signatures.is_none() {
@@ -394,7 +454,7 @@ impl LedgerRecord {
         }
 
         // Payload validation.
-        validate_payload(self)?;
+        validate_payload(self, profile)?;
 
         // Linkage.
         match (self.seq, prev) {
@@ -427,7 +487,7 @@ impl LedgerRecord {
         }
 
         // Hash recomputation.
-        let recomputed = content_hash(self);
+        let recomputed = content_hash(self)?;
         let recomputed_hex = hex::encode(recomputed);
         if recomputed_hex != self.hash {
             return Err(Error::HashMismatch {
@@ -454,7 +514,11 @@ fn next_seq(prev: &LedgerRecord) -> Result<u64> {
 ///
 /// The pinned keys are the only trust anchor; the chain is fully verifiable by
 /// any party. An empty file yields an error.
-pub fn verify_chain(text: &str, keys: &SuitePublicKeys) -> Result<Vec<LedgerRecord>> {
+///
+/// The keys' profile must match the genesis schema; a v1 chain needs v1
+/// keys and a CNSA 2.0 chain needs a CNSA 2.0 key.
+pub fn verify_chain<'a>(text: &str, keys: impl Into<PinnedRef<'a>>) -> Result<Vec<LedgerRecord>> {
+    let keys = keys.into();
     let mut records: Vec<LedgerRecord> = Vec::new();
 
     for (line_no, line) in text.lines().enumerate() {
@@ -478,6 +542,7 @@ pub fn verify_chain(text: &str, keys: &SuitePublicKeys) -> Result<Vec<LedgerReco
     if genesis.kind != LedgerKind::Genesis {
         return Err(Error::Ledger("first record must be genesis".into()));
     }
+    keys.profile().expect(genesis.profile()?, "ledger")?;
     // Genesis signatures + fingerprint.
     verify_signed_record(genesis, keys)?;
     let genesis_fp = genesis
@@ -508,15 +573,13 @@ pub fn verify_chain(text: &str, keys: &SuitePublicKeys) -> Result<Vec<LedgerReco
 }
 
 /// Verify the signatures of a signed record against pinned keys.
-fn verify_signed_record(record: &LedgerRecord, keys: &SuitePublicKeys) -> Result<()> {
+fn verify_signed_record(record: &LedgerRecord, keys: PinnedRef<'_>) -> Result<()> {
     let sigs = record
         .signatures
         .as_ref()
         .ok_or_else(|| Error::Ledger("record must be signed".into()))?;
-    let raw = sigs.to_raw()?;
     let hash_bytes = record.stored_hash_bytes()?;
-    keys.verify(&hash_bytes, &raw)?;
-    Ok(())
+    keys.verify(&hash_bytes, sigs)
 }
 
 /// Serialize a slice of records as JSONL text (one record per line).
@@ -693,5 +756,95 @@ mod tests {
         let tampered = format!("{}{}{}", &text[..start], replacement, &text[start + 1..]);
         assert!(verify_chain(&tampered, &pubkeys).is_err());
         let _ = keys;
+    }
+
+    // ---- schema 2 (CNSA 2.0) ------------------------------------------------
+
+    fn cnsa_chain() -> (&'static crate::cnsa::CnsaKeys, Vec<LedgerRecord>) {
+        let keys = crate::testutil::shared_cnsa_keys();
+        let g = LedgerRecord::genesis("cnsa-ledger", TIME, keys).unwrap();
+        let e = LedgerRecord::event(&g, TIME2, "boot", "ok").unwrap();
+        let root = "ab".repeat(48);
+        let c = LedgerRecord::checkpoint(&e, TIME2, "baseline", "", Some(&root), keys).unwrap();
+        (keys, vec![g, e, c])
+    }
+
+    #[test]
+    fn cnsa_chain_uses_schema_2_sha384_and_ml_dsa_87() {
+        let (keys, chain) = cnsa_chain();
+        let g = &chain[0];
+        assert_eq!(g.schema, 2);
+        assert_eq!(g.prev, genesis_prev(Profile::Cnsa2));
+        assert_eq!(g.prev.len(), 96);
+        assert_eq!(g.hash.len(), 96);
+        assert!(matches!(g.signatures, Some(SignatureBlock::Cnsa2(_))));
+        assert!(chain[1].signatures.is_none());
+        assert_eq!(chain[2].schema, 2);
+
+        let text = to_jsonl(&chain).unwrap();
+        assert!(!text.contains("ed25519"));
+        let verified = verify_chain(&text, &keys.public_key()).unwrap();
+        assert_eq!(verified.len(), 3);
+    }
+
+    #[test]
+    fn cnsa_record_hash_is_sha384_of_canonical_content() {
+        let (_, chain) = cnsa_chain();
+        let e = &chain[1];
+        let content = crate::canon::to_canonical_vec(&content_value(e));
+        assert_eq!(e.hash, hash::sha384_hex(&content));
+    }
+
+    #[test]
+    fn profiles_never_cross_verify() {
+        let (cnsa, chain) = cnsa_chain();
+        let text = to_jsonl(&chain).unwrap();
+        let v1 = crate::testutil::shared_keys().public_keys().unwrap();
+        let err = verify_chain(&text, &v1).unwrap_err();
+        assert!(format!("{err}").contains("profile"), "got: {err}");
+
+        let (_, g) = genesis();
+        let text = to_jsonl(&[g]).unwrap();
+        assert!(verify_chain(&text, &cnsa.public_key()).is_err());
+    }
+
+    #[test]
+    fn checkpoint_keys_must_match_chain_profile() {
+        let (_, chain) = cnsa_chain();
+        let v1 = crate::testutil::shared_keys();
+        assert!(LedgerRecord::checkpoint(&chain[1], TIME2, "s", "", None, v1).is_err());
+    }
+
+    #[test]
+    fn cnsa_checkpoint_rejects_a_v1_width_baseline_root() {
+        let (keys, chain) = cnsa_chain();
+        let short = "ab".repeat(32);
+        assert!(LedgerRecord::checkpoint(&chain[1], TIME2, "s", "", Some(&short), keys).is_err());
+    }
+
+    #[test]
+    fn mixed_schema_chain_is_rejected() {
+        let (keys, mut chain) = cnsa_chain();
+        chain[1].schema = 1;
+        let text = to_jsonl(&chain).unwrap();
+        assert!(verify_chain(&text, &keys.public_key()).is_err());
+    }
+
+    #[test]
+    fn v1_signature_block_on_schema_2_record_is_rejected() {
+        let (keys, mut chain) = cnsa_chain();
+        let (_, g1) = genesis();
+        chain[0].signatures = g1.signatures;
+        let text = to_jsonl(&chain).unwrap();
+        let err = verify_chain(&text, &keys.public_key()).unwrap_err();
+        assert!(format!("{err}").contains("profile"), "got: {err}");
+    }
+
+    #[test]
+    fn unknown_schema_is_rejected() {
+        let (keys, mut chain) = cnsa_chain();
+        chain[0].schema = 3;
+        let text = to_jsonl(&chain).unwrap();
+        assert!(verify_chain(&text, &keys.public_key()).is_err());
     }
 }

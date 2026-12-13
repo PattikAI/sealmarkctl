@@ -25,8 +25,8 @@ use serde_json::Value;
 use crate::canon::canonical;
 use crate::error::{Error, Result};
 use crate::hash;
-use crate::validate;
 use crate::signature::{SuiteKeys, SuitePublicKeys};
+use crate::validate;
 use crate::wire::Signatures;
 
 /// Manifest schema version understood by this crate.
@@ -68,6 +68,20 @@ pub struct FileEntry {
     pub blake3: String,
     /// Last-modification time in seconds since 1970-01-01T00:00:00Z.
     pub mtime_unix: u64,
+}
+
+impl FileEntry {
+    /// Measure a file from its contents. The caller (the CLI) supplies the
+    /// metadata; all hashing stays in the core.
+    pub fn measure(path: String, size: u64, mtime_unix: u64, contents: &[u8]) -> Self {
+        Self {
+            path,
+            size,
+            sha256: hash::sha256_hex(contents),
+            blake3: hash::blake3_hex(contents),
+            mtime_unix,
+        }
+    }
 }
 
 /// The fully-assembled, signed baseline manifest.
