@@ -9,9 +9,10 @@
 Signed, content-addressed baselines and hash-chained audit ledgers. Offline,
 post-quantum-ready, and small enough to audit in an afternoon.
 
-`sealmarkctl` records what a directory looks like today, signs that record
-under three independent signature suites, and lets you prove later that
-nothing changed. Verification works offline against pinned public keys. It
+`sealmarkctl` records what a directory looks like today, signs that record,
+and lets you prove later that nothing changed. New keys use the CNSA 2.0
+profile (ML-DSA-87 and SHA-384); the original triple-suite profile is still
+available and its artifacts keep verifying. Verification works offline against pinned public keys. It
 needs no server, account or network access.
 
 ```text
@@ -34,10 +35,10 @@ keygen → baseline build → baseline verify → ledger init → append → che
 
 | Area | Feature |
 | ---- | ------- |
-| Keys | Triple-suite keypair: Ed25519 (RFC 8032), ML-DSA-65 (FIPS 204), SLH-DSA-128s (FIPS 205) |
-| Baselines | Per-file SHA-256 + BLAKE3, size and mtime; BLAKE3 root over canonical JSON; all three suites sign the root |
+| Profiles | `cnsa2` (default): ML-DSA-87 (FIPS 204) and SHA-384, aligned with NSA CNSA 2.0. `v1`: Ed25519 + ML-DSA-65 + SLH-DSA-128s, SHA-256 and BLAKE3. See [docs/STANDARDS.md](docs/STANDARDS.md) |
+| Baselines | Per-file hash, size and mtime; a root over canonical JSON signed by the profile's suites ([v2](docs/specs/baseline-v2.md), [v1](docs/specs/baseline-v1.md)) |
 | Drift | `baseline verify --path` re-walks the scope and reports changed, missing and added files |
-| Ledgers | Append-only JSONL hash chain; signed genesis and checkpoint records; unsigned event records |
+| Ledgers | Append-only JSONL hash chain; signed genesis and checkpoint records; unsigned event records ([v2](docs/specs/ledger-v2.md), [v1](docs/specs/ledger-v1.md)) |
 | Binding | Checkpoints can bind a baseline root; `doctor` checks the binding |
 | OpenPGP | Detached binary-document V4 ECDSA signatures on brainpoolP256r1 (RFC 9580) |
 | Diagnostics | `doctor` runs every check independently and reports each one |
@@ -49,7 +50,7 @@ The core library has no network, filesystem or async code and is
 
 | Command | What it does |
 | ------- | ------------ |
-| `sealmarkctl keygen` | Generate a fresh triple-suite keypair |
+| `sealmarkctl keygen` | Generate a fresh keypair (`--profile cnsa2` by default, or `v1`) |
 | `sealmarkctl baseline build` | Walk a directory, hash every file, sign the manifest |
 | `sealmarkctl baseline verify` | Verify a manifest against pinned keys; `--path` adds a live drift check |
 | `sealmarkctl baseline fingerprint` | Print the signer fingerprint for a keys directory |
@@ -71,7 +72,7 @@ attestations:
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify sealmarkctl-v0.1.0-x86_64-unknown-linux-gnu.tar.gz --repo PattikAI/sealmarkctl
+gh attestation verify sealmarkctl-v0.2.0-x86_64-unknown-linux-gnu.tar.gz --repo PattikAI/sealmarkctl
 ```
 
 ### From source
@@ -96,25 +97,39 @@ cargo build --release --locked
 ```sh
 sealmarkctl keygen --keys keys/
 # keypair generated: keys/
-#   files: ed25519.{key,pub}, ml-dsa.{key,pub}, slh-dsa.{key,pub}, MANIFEST.json
+#   profile:     cnsa2 (schema 2, CNSA 2.0: ML-DSA-87, SHA-384)
+#   files:       ml-dsa-87.{key,pub}, MANIFEST.json
+#   fingerprint: 5c1e...
 ```
 
-Keys live under one directory owned by the signer:
+A keys directory holds one profile, and every other command follows it:
+baselines and ledgers signed with CNSA keys are format v2, those signed with
+v1 keys are format v1. `keygen` refuses a directory that already holds keys.
 
 ```text
-keys/
-  ed25519.key     {"schema":1,"algorithm":"ed25519","kind":"private","bytes":"<b64 seed>"}
-  ed25519.pub     {"schema":1,"algorithm":"ed25519","kind":"public","bytes":"<b64 public key>"}
-  ml-dsa.key      {"schema":1,"algorithm":"ml-dsa-65","kind":"private","bytes":"<b64 seed>"}
-  ml-dsa.pub      {"schema":1,"algorithm":"ml-dsa-65","kind":"public","bytes":"<b64 public key>"}
-  slh-dsa.key     {"schema":1,"algorithm":"slh-dsa-128s","kind":"private","bytes":"<b64 seed>"}
-  slh-dsa.pub     {"schema":1,"algorithm":"slh-dsa-128s","kind":"public","bytes":"<b64 public key>"}
-  MANIFEST.json   {"schema":1,"fingerprint":"<hex>","created":"<rfc3339>","tool":{...}}
+keys/                          (cnsa2, the default)
+  ml-dsa-87.key   {"schema":2,"algorithm":"ml-dsa-87","kind":"private","bytes":"<b64 seed>"}
+  ml-dsa-87.pub   {"schema":2,"algorithm":"ml-dsa-87","kind":"public","bytes":"<b64 public key>"}
+  MANIFEST.json   {"schema":2,"fingerprint":"<96 hex>","created":"<rfc3339>","tool":{...}}
 ```
 
-Private key files are never copied to a verifier host. The three public keys
-are the trust anchor; `MANIFEST.json`'s `fingerprint` is the signer identity
-that every manifest and ledger genesis record carries.
+For the original triple-suite keys, pass `--profile v1`:
+
+```text
+keys-v1/                       (sealmarkctl keygen --keys keys-v1/ --profile v1)
+  ed25519.key     {"schema":1,"algorithm":"ed25519","kind":"private","bytes":"<b64 seed>"}
+  ed25519.pub     {"schema":1,"algorithm":"ed25519","kind":"public","bytes":"<b64 public key>"}
+  ml-dsa.key      {"schema":1,"algorithm":"ml-dsa-65",...}
+  ml-dsa.pub
+  slh-dsa.key     {"schema":1,"algorithm":"slh-dsa-128s",...}
+  slh-dsa.pub
+  MANIFEST.json   {"schema":1,"fingerprint":"<64 hex>",...}
+```
+
+Private key files are never copied to a verifier host. The public keys are
+the trust anchor; `MANIFEST.json`'s `fingerprint` is the signer identity
+that every manifest and ledger genesis record carries. Artifacts of one
+profile never verify against keys of the other.
 
 ### Build a signed baseline of a directory
 
@@ -129,9 +144,12 @@ sealmarkctl baseline build --path ./src --keys keys/ --out baseline.json
 ```
 
 The manifest is a single signed, immutable, content-addressed JSON record. It
-sorts entries byte-wise by path, binds every file's size/SHA-256/BLAKE3/mtime
-into a BLAKE3 root over the canonical content, and signs that raw root under
-all three suites. Details: [`docs/specs/baseline-v1.md`](docs/specs/baseline-v1.md).
+sorts entries byte-wise by path, binds every file's size, hash and mtime into
+a root over the canonical content, and signs that raw root. With CNSA keys
+the file hashes and root are SHA-384 and the signature is ML-DSA-87
+([`baseline-v2.md`](docs/specs/baseline-v2.md)); with v1 keys they are
+SHA-256 + BLAKE3, a BLAKE3 root and three signatures
+([`baseline-v1.md`](docs/specs/baseline-v1.md)).
 
 Notes on the walk (v1):
 
@@ -174,8 +192,9 @@ sealmarkctl baseline verify --in baseline.json --keys keys/ --path ./src
 #   check:        OK - 3 matched, 0 changed, 0 missing, 0 added
 ```
 
-The check is byte-wise on the stored entries (path, size, sha256, blake3,
-**mtime**) - any drift is reported and fails verification with exit 5:
+The check is byte-wise on the stored entries (path, size, the profile's file
+hashes, **mtime**) - any drift is reported and fails verification with exit 5.
+A v1 manifest looks like this (a v2 one reports `sha384 changed`):
 
 ```text
   changed:      notes.md (sha256 changed, blake3 changed, mtime 1700000000 -> 1700000123)
@@ -198,8 +217,9 @@ sealmarkctl baseline fingerprint --keys keys/
 # fingerprint: 76be93fb1c57ab7b9873e9501c9c2b3f49ad8015756d378922ec8e68cb739706
 ```
 
-Fingerprint = SHA-256 of the concatenated three public keys
-(`ed25519_pk ‖ ml-dsa-65_pk ‖ slh-dsa-128s_pk`), lowercase hex.
+For `cnsa2` keys the fingerprint is SHA-384 of the ML-DSA-87 public key (96
+hex chars). For `v1` keys it is SHA-256 of the concatenated three public keys
+(`ed25519_pk ‖ ml-dsa-65_pk ‖ slh-dsa-128s_pk`), 64 hex chars.
 
 ### Create and extend an audit ledger
 
@@ -215,7 +235,7 @@ sealmarkctl ledger append --ledger audit.ledger --keys keys/ \
 # appended event: seq 1 @ 2027-01-01T00:00:00Z
 
 sealmarkctl ledger checkpoint --ledger audit.ledger --keys keys/ \
-  --subject "signed baseline" --detail "approved scope" --baseline-root <64-hex>
+  --subject "signed baseline" --detail "approved scope" --baseline-root <root hex>
 # appended checkpoint: seq 2 @ ...
 #   subject: signed baseline
 #   baseline_root: <hex>
@@ -230,8 +250,10 @@ sealmarkctl ledger verify --ledger audit.ledger --keys keys/
 
 Appends and checkpoints re-verify the existing chain **before** extending it -
 append never layers new history on a broken one. Genesis and checkpoints are
-triple-signed over the stored record hash; events are unsigned. Details:
-[`docs/specs/ledger-v1.md`](docs/specs/ledger-v1.md).
+signed over the stored record hash (ML-DSA-87 over SHA-384 for `cnsa2`, three
+suites over SHA-256 for `v1`); events are unsigned. A checkpoint's
+`--baseline-root` must be a root of the same profile. Details:
+[`ledger-v2.md`](docs/specs/ledger-v2.md), [`ledger-v1.md`](docs/specs/ledger-v1.md).
 
 ### Diagnose the artifacts (`doctor`)
 
@@ -355,8 +377,9 @@ What can fail under exit 5:
 | Key load | Malformed key file, wrong algorithm tag, public/private mismatch | Key loader, `doctor` keyset check |
 | Fingerprint mismatch | Manifest or ledger was signed by a different key set than the one pinned | `baseline verify`, `ledger verify` |
 | Strict parse | Unknown field, non-UTC timestamp, unsorted or duplicate entries | Core parsers |
+| Profile mismatch | The artifact's schema is not the pinned keys' profile (for example a v1 manifest checked with CNSA keys) | `baseline verify`, `ledger verify`, `doctor` |
 | Root mismatch | Entries were edited after signing | `baseline verify` |
-| Signature | Any one of the three suites fails | `baseline verify`, `ledger verify` |
+| Signature | A signature fails (any one of the three suites for `v1`) | `baseline verify`, `ledger verify` |
 | Drift | Live files differ from the manifest (changed, missing, added) | `baseline verify --path`, `doctor` |
 | Chain break | A ledger record was edited, deleted, reordered or replayed | `ledger verify`, and before every `append` and `checkpoint` |
 | Binding | A checkpoint's `baseline_root` does not match the manifest | `doctor` |
@@ -384,8 +407,8 @@ flowchart LR
         ledger[Ledger chain]
         drift[Drift detection]
         canon[Canonical JSON]
-        hash[SHA-256 / BLAKE3]
-        sig[Ed25519 + ML-DSA-65 + SLH-DSA-128s]
+        hash[SHA-384 / SHA-256 / BLAKE3]
+        sig[ML-DSA-87 or Ed25519 + ML-DSA-65 + SLH-DSA-128s]
         pgp[OpenPGP RFC 9580]
     end
 
@@ -410,8 +433,9 @@ verifies, and touches nothing outside memory. The CLI is the only crate that
 touches the filesystem, the clock and the terminal.
 
 More detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The on-disk
-formats are specified in [docs/specs/baseline-v1.md](docs/specs/baseline-v1.md)
-and [docs/specs/ledger-v1.md](docs/specs/ledger-v1.md).
+formats are specified in [docs/specs/](docs/specs/): baseline
+[v2](docs/specs/baseline-v2.md) and [v1](docs/specs/baseline-v1.md), ledger
+[v2](docs/specs/ledger-v2.md) and [v1](docs/specs/ledger-v1.md).
 
 ```text
 crates/sealmark-core/   verification core
@@ -426,9 +450,11 @@ deny.toml               dependency policy (licenses, advisories, sources)
 - Files are read whole into memory before hashing. Very large files need a
   future streaming path.
 - Baselines are built on demand. This is not a live file monitor.
-- The crypto profile is not CNSA 2.0 compliant (ML-DSA-65 rather than
-  ML-DSA-87, SLH-DSA rather than LMS/XMSS, SHA-256 and BLAKE3 rather than
-  SHA-384/512). See [docs/STANDARDS.md](docs/STANDARDS.md).
+- The `cnsa2` profile uses CNSA 2.0 algorithms, but no crate is a FIPS
+  140-3 validated module and LMS/XMSS are not offered. The `v1` profile is
+  not CNSA 2.0. See [docs/STANDARDS.md](docs/STANDARDS.md).
+- A ledger cannot detect records cut from its end on its own; anchor the
+  latest hash elsewhere ([ledger-v2](docs/specs/ledger-v2.md#what-the-chain-cannot-detect-alone)).
 - The ledger is tamper-evident, not tamper-proof. Someone who can rewrite the
   whole file, including every hash and signature, can forge a consistent
   ledger. External anchoring is not built yet.
@@ -441,12 +467,12 @@ license allowlist ([`deny.toml`](deny.toml)).
 
 | Crate | Used for | License |
 | ----- | -------- | ------- |
-| [`sha2`](https://crates.io/crates/sha2) | SHA-256 | MIT OR Apache-2.0 |
+| [`sha2`](https://crates.io/crates/sha2) | SHA-384 and SHA-256 | MIT OR Apache-2.0 |
 | [`sha3`](https://crates.io/crates/sha3) | SHA-3 / SHAKE | MIT OR Apache-2.0 |
 | [`sha1`](https://crates.io/crates/sha1) | OpenPGP V4 fingerprints | MIT OR Apache-2.0 |
 | [`blake3`](https://crates.io/crates/blake3) | BLAKE3 file hashes and roots | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception |
 | [`ed25519-dalek`](https://crates.io/crates/ed25519-dalek) | Ed25519 signatures | BSD-3-Clause |
-| [`ml-dsa`](https://crates.io/crates/ml-dsa) | ML-DSA-65 (FIPS 204) | MIT OR Apache-2.0 |
+| [`ml-dsa`](https://crates.io/crates/ml-dsa) | ML-DSA-87 and ML-DSA-65 (FIPS 204) | MIT OR Apache-2.0 |
 | [`fips205`](https://crates.io/crates/fips205) | SLH-DSA-128s (FIPS 205) | MIT OR Apache-2.0 |
 | [`ecdsa`](https://crates.io/crates/ecdsa), [`bp256`](https://crates.io/crates/bp256) | OpenPGP ECDSA on brainpoolP256r1 | MIT OR Apache-2.0 |
 | [`getrandom`](https://crates.io/crates/getrandom) | OS randomness for key generation | MIT OR Apache-2.0 |

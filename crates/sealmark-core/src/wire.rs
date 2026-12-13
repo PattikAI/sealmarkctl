@@ -5,6 +5,8 @@
 //! IO: files are written by the CLI layer, which uses these helpers to
 //! (de)serialize the block.
 
+use crate::cnsa::CnsaSignatures;
+use crate::profile::Profile;
 use crate::signature::{
     ED25519_SIG_LEN, ML_DSA_SIG_LEN, SLH_DSA_SIG_LEN, SuiteSignatures, decode_signature_b64,
     encode_signature_b64,
@@ -57,5 +59,29 @@ impl Signatures {
             ml_dsa,
             slh_dsa: slh_dsa_arr,
         })
+    }
+}
+
+/// A signature block of either profile, as it appears on ledger records.
+///
+/// The two shapes share no field names and each rejects unknown fields, so
+/// exactly one can match a given JSON object. Which one is allowed is decided
+/// by the record's `schema`, and checked again at verification.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum SignatureBlock {
+    /// `{"ed25519", "ml-dsa-65", "slh-dsa-128s"}` (schema 1).
+    V1(Signatures),
+    /// `{"ml-dsa-87"}` (schema 2).
+    Cnsa2(CnsaSignatures),
+}
+
+impl SignatureBlock {
+    /// The profile whose suites this block holds.
+    pub fn profile(&self) -> Profile {
+        match self {
+            SignatureBlock::V1(_) => Profile::V1,
+            SignatureBlock::Cnsa2(_) => Profile::Cnsa2,
+        }
     }
 }

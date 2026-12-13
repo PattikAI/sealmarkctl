@@ -1,7 +1,7 @@
 //! Pure drift computation between a signed manifest and the live filesystem.
 //!
 //! The core never walks the filesystem — that's the CLI's job. This module
-//! takes two sorted lists of [`FileEntry`]es (expected from the manifest,
+//! takes two lists of entries of one format (expected from the manifest,
 //! actual from a walk) and reports exactly what changed:
 //!
 //! * **changed** — same path, different content/metadata
@@ -14,6 +14,15 @@
 use std::collections::BTreeMap;
 
 use crate::manifest::FileEntry;
+
+/// A measured file in some manifest format, as drift detection sees it.
+pub trait MeasuredEntry {
+    /// Path relative to the scope root.
+    fn path(&self) -> &str;
+    /// Human-readable list of fields that differ between the recorded entry
+    /// (`self`) and the live one. Empty when they match.
+    fn changes(&self, live: &Self) -> Vec<String>;
+}
 
 /// One drift item: a path plus the structured detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,11 +72,9 @@ impl DriftReport {
 /// list. Either may be unsorted; both are taken by path, duplicates in
 /// `actual` collapse (identical-or-not) and duplicates in `expected` are
 /// rejected by the manifest's own strict validation.
-pub fn diff_entries(expected: &[FileEntry], actual: &[FileEntry]) -> DriftReport {
-    let expected_map: BTreeMap<&str, &FileEntry> =
-        expected.iter().map(|e| (e.path.as_str(), e)).collect();
-    let actual_map: BTreeMap<&str, &FileEntry> =
-        actual.iter().map(|e| (e.path.as_str(), e)).collect();
+pub fn diff_entries<E: MeasuredEntry>(expected: &[E], actual: &[E]) -> DriftReport {
+    let expected_map: BTreeMap<&str, &E> = expected.iter().map(|e| (e.path(), e)).collect();
+    let actual_map: BTreeMap<&str, &E> = actual.iter().map(|e| (e.path(), e)).collect();
 
     let mut report = DriftReport::default();
 
@@ -75,13 +82,14 @@ pub fn diff_entries(expected: &[FileEntry], actual: &[FileEntry]) -> DriftReport
         match actual_map.get(path) {
             None => report.missing.push(path.to_string()),
             Some(actual_entry) => {
-                if let Some(detail) = changed_fields(expected_entry, actual_entry) {
+                let diffs = expected_entry.changes(actual_entry);
+                if diffs.is_empty() {
+                    report.matched += 1;
+                } else {
                     report.changed.push(Drift {
                         path: path.to_string(),
-                        detail,
+                        detail: diffs.join(", "),
                     });
-                } else {
-                    report.matched += 1;
                 }
             }
         }
@@ -97,28 +105,26 @@ pub fn diff_entries(expected: &[FileEntry], actual: &[FileEntry]) -> DriftReport
     report
 }
 
-/// Build a per-field summary string when an entry changed, else None.
-fn changed_fields(expected: &FileEntry, actual: &FileEntry) -> Option<String> {
-    let mut diffs = Vec::new();
-    if expected.size != actual.size {
-        diffs.push(format!("size {} -> {}", expected.size, actual.size));
+impl MeasuredEntry for FileEntry {
+    fn path(&self) -> &str {
+        &self.path
     }
-    if expected.sha256 != actual.sha256 {
-        diffs.push("sha256 changed".to_string());
-    }
-    if expected.blake3 != actual.blake3 {
-        diffs.push("blake3 changed".to_string());
-    }
-    if expected.mtime_unix != actual.mtime_unix {
-        diffs.push(format!(
-            "mtime {} -> {}",
-            expected.mtime_unix, actual.mtime_unix
-        ));
-    }
-    if diffs.is_empty() {
-        None
-    } else {
-        Some(diffs.join(", "))
+
+    fn changes(&self, live: &Self) -> Vec<String> {
+        let mut diffs = Vec::new();
+        if self.size != live.size {
+            diffs.push(format!("size {} -> {}", self.size, live.size));
+        }
+        if self.sha256 != live.sha256 {
+            diffs.push("sha256 changed".to_string());
+        }
+        if self.blake3 != live.blake3 {
+            diffs.push("blake3 changed".to_string());
+        }
+        if self.mtime_unix != live.mtime_unix {
+            diffs.push(format!("mtime {} -> {}", self.mtime_unix, live.mtime_unix));
+        }
+        diffs
     }
 }
 

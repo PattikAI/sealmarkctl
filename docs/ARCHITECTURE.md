@@ -31,7 +31,8 @@ The two crates are kept deliberately separate:
 
 - **`sealmark-core`** - no `std::fs`, no `std::net`, no `std::process`. All
   hashing lives behind `hash()`; all signed artifacts go through
-  `Manifest` / `LedgerRecord`. Target: auditable in a day. No
+  `Baseline` (which dispatches to `Manifest` or `ManifestV2`) and
+  `LedgerRecord`. Target: auditable in a day. No
   `#![forbid(unsafe_code)]` exceptions.
 - **`sealmark-cli`** - the only crate allowed to touch the filesystem, stderr,
   stdout, and the clock. It contains the CLI (clap), the filesystem walker,
@@ -43,6 +44,37 @@ the core carries almost all the security-critical logic. That keeps the trust
 boundary crisp: anything outside the core is untrusted-but-fast, anything
 inside is trusted-but-bounded.
 
+## Domain model: profiles
+
+A **profile** names one complete set of algorithms, and the `schema` number
+of every artifact names its profile. Nothing is negotiated per field.
+
+```text
+Profile::V1    = schema 1   Ed25519 + ML-DSA-65 + SLH-DSA-128s, SHA-256/BLAKE3
+Profile::Cnsa2 = schema 2   ML-DSA-87, SHA-384                    (CNSA 2.0, default)
+```
+
+The core types that carry a profile:
+
+| Type | Role |
+| --- | --- |
+| `Profile` | the enum above; `schema()`, `name()`, `from_schema()`, `expect()` |
+| `SignerRef<'a>` / `PinnedRef<'a>` | borrowed signing / verifying keys of either profile; the only key types the formats take |
+| `SignatureBlock` | a parsed signature object of either profile |
+| `Baseline` | `V1(Manifest)` or `Cnsa2(ManifestV2)`, chosen by peeking `schema` |
+| `LedgerRecord` | one record type for both profiles; the digest width follows `schema` |
+| `MeasuredEntry` | what `diff_entries` needs from an entry, so drift works for `FileEntry` and `FileEntryV2` |
+
+The rule that keeps profiles apart: a verifier first checks that the
+artifact's profile equals the pinned keys' profile (`Profile::expect`) and
+fails with a message naming both. Shared field rules (timestamps, labels,
+paths, hex) live once in the private `validate` module.
+
+On the CLI side, `keys.rs` owns the on-disk keyset (`KeySet`,
+`PublicKeySet`), detects a directory's profile from `MANIFEST.json`, and
+hands the core `SignerRef` / `PinnedRef`. The walker takes the profile's
+`measure` function from the core, so it never chooses a hash itself.
+
 ## Data flow
 
 ### Signing flow (baseline build)
@@ -50,17 +82,18 @@ inside is trusted-but-bounded.
 ```text
   sealmarkctl baseline build
     ↓
-  load key material (<keys>/{ed25519,ml-dsa,slh-dsa}.{key,pub} + MANIFEST.json)
+  load key material and detect the profile (MANIFEST.json schema)
     ↓
-  walk scope directory (CLI only; symlinks skipped & reported; whole files read)
+  walk scope directory with the profile's measure fn (CLI only; symlinks
+  skipped & reported; whole files read)
     ↓
-  Manifest::build(host, scope, created, counterstamp, entries, keys)
+  cnsa2: ManifestV2::build(...)        v1: Manifest::build(...)
     ↓
     ├─ sort + dedup entries (byte-wise by path)
     ├─ validate entries (paths, hashes, host, timestamps, scope)
-    ├─ root = BLAKE3(canonical signed content)
-    ├─ fingerprint = SHA-256(ed25519_pk ‖ ml-dsa-65_pk ‖ slh-dsa-128s_pk)
-    └─ sign raw 32-byte root: ed25519 + ML-DSA-65 + SLH-DSA-128s
+    ├─ root = SHA-384 (cnsa2) | BLAKE3 (v1) of the canonical signed content
+    ├─ fingerprint = SHA-384(ml-dsa-87_pk) | SHA-256(ed25519_pk ‖ ml-dsa-65_pk ‖ slh-dsa-128s_pk)
+    └─ sign the raw root: ML-DSA-87 (48 bytes) | three suites (32 bytes)
     ↓
   atomic write <out> (tmp file → rename)
 ```
@@ -72,10 +105,11 @@ inside is trusted-but-bounded.
     ↓
   load pinned public keys (strict shape checks + MANIFEST.json fingerprint match)
     ↓
-  read + parse manifest (strict: unknown fields rejected)
+  read `schema`, parse strictly as Baseline::V1 or Baseline::Cnsa2
+    ├─ require the manifest's profile to equal the pinned keys' profile
     ├─ re-validate structure (host, scope, entries, ordering)
     ├─ recompute root from stored content; require equality with stored root
-    ├─ re-decode signatures; verify all three against pinned keys
+    ├─ re-decode signatures; verify the profile's suites against pinned keys
     └─ re-derive fingerprint; require equality with stored fingerprint
     ↓
   [--path given]  re-walk the scope, re-hash, and diff against the stored
@@ -147,16 +181,19 @@ on brainpoolP256r1 - the curve of the gpg4win release-signing key.
 
 | Suite | Primitive | Context | Family |
 | --- | --- | --- | --- |
+| ML-DSA-87 (`cnsa2`) | FIPS 204, `try_sign`, deterministic | empty `b""` | lattice |
 | Ed25519 | RFC 8032, deterministic | empty `b""` | classical |
 | ML-DSA-65 | FIPS 204, `try_sign`, deterministic | empty `b""` | lattice |
 | SLH-DSA-128s | FIPS 205, `try_sign(msg, b"", false)`, non-hedged | empty `b""` | hash |
 
 Every signed artifact (manifests, ledger genesis/checkpoints) signs the
-**raw 32-byte root** - never file digests, never entries. The signed message
-is exactly the root; the context string is empty for all three suites.
+**raw root** (48 bytes for `cnsa2`, 32 for `v1`) - never file digests, never
+entries. The signed message is exactly the root; the context string is
+empty for every suite.
 
-**Fingerprint** is the SHA-256 of the concatenated three public keys
-(`ed25519_pk ‖ ml-dsa-65_pk ‖ slh-dsa-128s_pk`), lowercase hex. It is the
+**Fingerprint** is SHA-384 of the ML-DSA-87 public key for `cnsa2`, and
+SHA-256 of the concatenated three public keys
+(`ed25519_pk ‖ ml-dsa-65_pk ‖ slh-dsa-128s_pk`) for `v1`, lowercase hex. It is the
 signer's identity; every manifest and ledger genesis carries it, and verifiers
 re-derive it from the pinned keys.
 
@@ -164,9 +201,10 @@ re-derive it from the pinned keys.
 
 | Hash | Width | Role |
 | --- | --- | --- |
-| SHA-256 | 32 bytes | baseline per-file identity and ledger record hash |
-| BLAKE3 | 32 bytes | baseline/content-addressing hash; `root` over the canonical manifest content |
-| SHA3-512 | 64 bytes | Gov-profile content-addressing hook (`hash.rs`); not yet wired into v1 |
+| SHA-384 | 48 bytes | `cnsa2`: per-file hash, manifest root, ledger record hash, fingerprint |
+| SHA-256 | 32 bytes | `v1`: per-file identity, ledger record hash, fingerprint |
+| BLAKE3 | 32 bytes | `v1`: per-file hash and `root` over the canonical manifest content |
+| SHA3-512 | 64 bytes | primitive only (`hash.rs`); not used by any format, and not a CNSA 2.0 general hash |
 
 Canonical JSON is the single most security-critical serialization rule in the
 repo: object keys sorted byte-wise, compact, integers only, all fields
@@ -194,13 +232,14 @@ hard breaking change.
 
 ## Testing strategy
 
-- **Core unit tests** (~100): roundtrip build/verify, tamper detection,
+- **Core unit tests** (~140): roundtrip build/verify, tamper detection,
   strict-parse rejection, ordering checks, fingerprint identity,
   ledger-chain walk (gap/replay/forgery), plus the OpenPGP packet-parsing
   and ECDSA verification suite. `testutil::shared_keys()` amortizes the
   ~0.3 s SLH-DSA keygen across tests.
-- **CLI integration tests** (~24): real-binary runs across temp directories -
-  keygen files, full baseline roundtrip, tamper detection, ledger
+- **CLI integration tests** (~35): real-binary runs across temp directories -
+  keygen files for both profiles, cross-profile rejection, a golden v1
+  fixture written by 0.1.0 that must keep verifying, full baseline roundtrip, tamper detection, ledger
   init/append/checkpoint/verify, doctor's per-check outcomes, exit-code
   contracts, `--json` envelope shape, no-overwrite and chain-refusal
   semantics.
@@ -213,9 +252,11 @@ test suite is fully offline and CI-able.
 
 ## Extension points
 
-- `docs/specs/baseline-v1.md` and `docs/specs/ledger-v1.md` are the
-  published formats; anything beyond v1 must bump the format schema.
+- `docs/specs/` holds the published formats (v1 and v2); any new algorithm
+  set is a new `Profile` and a new schema number, never a change to an
+  existing one.
 - `sealmark-core` is the home for any future format work - the CLI must not
   reimplement canonicalization or signature checks.
-- The `sha3_512` Gov-profile wire-in: add a scope/policy toggle and swap the
-  v1 BLAKE3 root path; the signed-content plumbing does not change.
+- A new profile (for example LMS for firmware signing) adds a `Profile`
+  variant, a key type behind `SignerRef` / `PinnedRef`, and a manifest type
+  behind `Baseline`; the exhaustive matches show every place to extend.

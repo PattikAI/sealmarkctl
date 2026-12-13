@@ -39,11 +39,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Generate a fresh triple-suite keypair.
+    /// Generate a fresh keypair (CNSA 2.0 ML-DSA-87 by default).
     Keygen {
-        /// Directory to write keys into (created if missing).
+        /// Directory to write keys into (created if missing; must not hold keys).
         #[arg(long, default_value = "keys")]
         keys: PathBuf,
+        /// Key profile: `cnsa2` (ML-DSA-87 + SHA-384, schema 2) or `v1`
+        /// (Ed25519 + ML-DSA-65 + SLH-DSA-128s, schema 1).
+        #[arg(long, default_value = "cnsa2", value_parser = parse_profile)]
+        profile: sealmark_core::Profile,
     },
     /// Manage baseline manifests.
     Baseline {
@@ -182,7 +186,8 @@ enum LedgerCommand {
         /// Optional detail.
         #[arg(long, default_value = "")]
         detail: String,
-        /// Optional baseline root hex this checkpoint binds.
+        /// Optional baseline root hex this checkpoint binds (64 hex chars for v1,
+        /// 96 for cnsa2).
         #[arg(long)]
         baseline_root: Option<String>,
     },
@@ -216,6 +221,10 @@ fn main() {
     }
 }
 
+fn parse_profile(name: &str) -> Result<sealmark_core::Profile, String> {
+    sealmark_core::Profile::from_name(name).map_err(|e| e.to_string())
+}
+
 fn command_name(cmd: &Command) -> &'static str {
     match cmd {
         Command::Keygen { .. } => "keygen",
@@ -239,7 +248,7 @@ fn command_name(cmd: &Command) -> &'static str {
 
 fn run(cmd: &Command) -> anyhow::Result<serde_json::Value> {
     match cmd {
-        Command::Keygen { keys } => cmd_keygen(keys.clone()),
+        Command::Keygen { keys, profile } => cmd_keygen(keys.clone(), *profile),
         Command::Baseline { cmd } => match cmd {
             BaselineCommand::Build { path, keys, out } => {
                 cmd_baseline_build(path.clone(), keys.clone(), out.clone())

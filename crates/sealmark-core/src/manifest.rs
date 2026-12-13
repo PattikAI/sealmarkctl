@@ -26,6 +26,7 @@ use crate::canon::canonical;
 use crate::error::{Error, Result};
 use crate::hash;
 use crate::signature::{SuiteKeys, SuitePublicKeys};
+use crate::validate;
 use crate::wire::Signatures;
 
 /// Manifest schema version understood by this crate.
@@ -69,6 +70,20 @@ pub struct FileEntry {
     pub mtime_unix: u64,
 }
 
+impl FileEntry {
+    /// Measure a file from its contents. The caller (the CLI) supplies the
+    /// metadata; all hashing stays in the core.
+    pub fn measure(path: String, size: u64, mtime_unix: u64, contents: &[u8]) -> Self {
+        Self {
+            path,
+            size,
+            sha256: hash::sha256_hex(contents),
+            blake3: hash::blake3_hex(contents),
+            mtime_unix,
+        }
+    }
+}
+
 /// The fully-assembled, signed baseline manifest.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -96,82 +111,6 @@ pub struct Manifest {
     pub signatures: Signatures,
 }
 
-/// Parse and validate an RFC 3339 UTC timestamp string. Rejects any other
-/// format or non-UTC offset.
-pub(crate) fn validate_rfc3339_utc(s: &str, field: &str) -> Result<()> {
-    use time::format_description::well_known::Rfc3339;
-    let parsed = time::OffsetDateTime::parse(s, &Rfc3339)
-        .map_err(|e| Error::Structure(format!("{field}: bad RFC 3339 time {s:?}: {e}")))?;
-    if parsed.offset() != time::UtcOffset::UTC {
-        return Err(Error::Structure(format!(
-            "{field}: not UTC: {s:?} (offset {})",
-            parsed.offset()
-        )));
-    }
-    Ok(())
-}
-
-/// Validate a single entry's path syntax.
-fn validate_path(path: &str) -> Result<()> {
-    if path.is_empty() {
-        return Err(Error::Structure("entry path: empty".into()));
-    }
-    if path.starts_with('/') || path.starts_with('\\') {
-        return Err(Error::Structure(format!(
-            "entry path {path:?}: must be relative"
-        )));
-    }
-    if path.ends_with('/') {
-        return Err(Error::Structure(format!(
-            "entry path {path:?}: trailing slash not allowed"
-        )));
-    }
-    if path.contains('\\') {
-        return Err(Error::Structure(format!(
-            "entry path {path:?}: backslash not allowed (use '/')"
-        )));
-    }
-    // No empty segments ("."), no ".." segments.
-    for segment in path.split('/') {
-        if segment.is_empty() {
-            return Err(Error::Structure(format!(
-                "entry path {path:?}: empty segment"
-            )));
-        }
-        if segment == "." {
-            return Err(Error::Structure(format!(
-                "entry path {path:?}: bare '.' segment"
-            )));
-        }
-        if segment == ".." {
-            return Err(Error::Structure(format!(
-                "entry path {path:?}: '..' segment"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Validate a hex-encoded lowercase-hex hash.
-fn validate_hex(s: &str, expected_len: usize, field: &str) -> Result<()> {
-    if s.len() != expected_len * 2 {
-        return Err(Error::Structure(format!(
-            "{field}: expected {} hex chars, got {}",
-            expected_len * 2,
-            s.len()
-        )));
-    }
-    if !s
-        .bytes()
-        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
-        return Err(Error::Structure(format!(
-            "{field}: expected lowercase hex, got {s:?}"
-        )));
-    }
-    Ok(())
-}
-
 impl Manifest {
     /// Build a signed manifest from a validated, sorted list of entries.
     ///
@@ -188,18 +127,10 @@ impl Manifest {
         mut entries: Vec<FileEntry>,
         keys: &SuiteKeys,
     ) -> Result<Self> {
-        if host.is_empty() {
-            return Err(Error::Structure("host: empty".into()));
-        }
-        if host.len() > 255 {
-            return Err(Error::Structure(format!(
-                "host: too long ({} chars, max 255)",
-                host.len()
-            )));
-        }
-        validate_rfc3339_utc(created, "created")?;
+        validate::label(host, "host")?;
+        validate::rfc3339_utc(created, "created")?;
         if let Some(cs) = &counterstamp {
-            validate_rfc3339_utc(cs, "counterstamp")?;
+            validate::rfc3339_utc(cs, "counterstamp")?;
         }
 
         // Sort + dedup.
@@ -215,9 +146,9 @@ impl Manifest {
 
         // Validate each entry.
         for e in &entries {
-            validate_path(&e.path)?;
-            validate_hex(&e.sha256, 32, "entry.sha256")?;
-            validate_hex(&e.blake3, 32, "entry.blake3")?;
+            validate::entry_path(&e.path)?;
+            validate::lower_hex(&e.sha256, 32, "entry.sha256")?;
+            validate::lower_hex(&e.blake3, 32, "entry.blake3")?;
         }
 
         // Compute root over the signed content.
@@ -317,9 +248,9 @@ impl Manifest {
         if self.scope.root.is_empty() {
             return Err(Error::Structure("scope.root: empty".into()));
         }
-        validate_rfc3339_utc(&self.created, "created")?;
+        validate::rfc3339_utc(&self.created, "created")?;
         if let Some(cs) = &self.counterstamp {
-            validate_rfc3339_utc(cs, "counterstamp")?;
+            validate::rfc3339_utc(cs, "counterstamp")?;
         }
 
         // Entries sorted byte-wise and unique.
@@ -341,9 +272,9 @@ impl Manifest {
         }
 
         for e in &self.entries {
-            validate_path(&e.path)?;
-            validate_hex(&e.sha256, 32, "entry.sha256")?;
-            validate_hex(&e.blake3, 32, "entry.blake3")?;
+            validate::entry_path(&e.path)?;
+            validate::lower_hex(&e.sha256, 32, "entry.sha256")?;
+            validate::lower_hex(&e.blake3, 32, "entry.blake3")?;
         }
 
         Ok(())

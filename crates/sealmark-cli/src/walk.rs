@@ -3,7 +3,9 @@
 //! This is the only place in the CLI that walks the filesystem. Policy:
 //!
 //! * Scope root must be a directory.
-//! * Regular files are measured (size, SHA-256, BLAKE3, mtime).
+//! * Regular files are measured by the caller's `measure` function, which the
+//!   core supplies per profile (`FileEntry::measure` for v1,
+//!   `FileEntryV2::measure` for CNSA 2.0); the walker never picks a hash.
 //! * Symlinks are skipped (never followed) and counted — a baseline must not
 //!   silently depend on a link target's contents.
 //! * Directories that are symlinks are not traversed (and are reported so
@@ -19,13 +21,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 
-use sealmark_core::FileEntry;
-
 /// What the walk produced.
-#[derive(Debug, Default)]
-pub struct WalkOutcome {
+#[derive(Debug)]
+pub struct WalkOutcome<E> {
     /// Entries, unsorted (the core sorts and validates them).
-    pub entries: Vec<FileEntry>,
+    pub entries: Vec<E>,
     /// Files or special entries skipped during the walk.
     pub skipped: usize,
     /// Directories visited.
@@ -34,8 +34,11 @@ pub struct WalkOutcome {
     pub symlinked_dirs: Vec<PathBuf>,
 }
 
+/// How the core turns one file into an entry: `(path, size, mtime_unix, contents)`.
+pub type Measure<E> = fn(String, u64, u64, &[u8]) -> E;
+
 /// Walk a scope root and compute entries for every regular file.
-pub fn walk_scope(root: &Path) -> Result<WalkOutcome, anyhow::Error> {
+pub fn walk_scope<E>(root: &Path, measure: Measure<E>) -> Result<WalkOutcome<E>, anyhow::Error> {
     let abs = if root.is_absolute() {
         root.to_path_buf()
     } else {
@@ -47,12 +50,22 @@ pub fn walk_scope(root: &Path) -> Result<WalkOutcome, anyhow::Error> {
         bail!("scope root {abs:?} is not a directory");
     }
 
-    let mut outcome = WalkOutcome::default();
-    walk_dir(&abs, PathBuf::from(""), &mut outcome)?;
+    let mut outcome = WalkOutcome {
+        entries: Vec::new(),
+        skipped: 0,
+        directories: 0,
+        symlinked_dirs: Vec::new(),
+    };
+    walk_dir(&abs, PathBuf::from(""), measure, &mut outcome)?;
     Ok(outcome)
 }
 
-fn walk_dir(root: &Path, rel: PathBuf, outcome: &mut WalkOutcome) -> Result<(), anyhow::Error> {
+fn walk_dir<E>(
+    root: &Path,
+    rel: PathBuf,
+    measure: Measure<E>,
+    outcome: &mut WalkOutcome<E>,
+) -> Result<(), anyhow::Error> {
     let abs_dir = if rel.as_os_str().is_empty() {
         root.to_path_buf()
     } else {
@@ -95,7 +108,7 @@ fn walk_dir(root: &Path, rel: PathBuf, outcome: &mut WalkOutcome) -> Result<(), 
 
         if file_type.is_dir() {
             outcome.directories += 1;
-            walk_dir(root, rel_path, outcome)?;
+            walk_dir(root, rel_path, measure, outcome)?;
             continue;
         }
 
@@ -104,7 +117,7 @@ fn walk_dir(root: &Path, rel: PathBuf, outcome: &mut WalkOutcome) -> Result<(), 
             continue;
         }
 
-        match measure_file(&abs_path, &rel_path) {
+        match measure_file(&abs_path, &rel_path, measure) {
             Ok(entry) => outcome.entries.push(entry),
             Err(_) => outcome.skipped += 1,
         }
@@ -115,14 +128,13 @@ fn walk_dir(root: &Path, rel: PathBuf, outcome: &mut WalkOutcome) -> Result<(), 
 
 /// Compute the baseline entry for a single file. Reads the file into memory
 /// (see module docs).
-fn measure_file(abs_path: &Path, rel_path: &Path) -> Result<FileEntry, anyhow::Error> {
+fn measure_file<E>(
+    abs_path: &Path,
+    rel_path: &Path,
+    measure: Measure<E>,
+) -> Result<E, anyhow::Error> {
     let meta = fs::metadata(abs_path)?;
-    let size = meta.len();
-
     let contents = fs::read(abs_path)?;
-    let sha256_hex = sealmark_core::sha256_hex(&contents);
-    let blake3_hex = sealmark_core::blake3_hex(&contents);
-
     let mtime_unix = meta
         .modified()
         .ok()
@@ -130,13 +142,12 @@ fn measure_file(abs_path: &Path, rel_path: &Path) -> Result<FileEntry, anyhow::E
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    Ok(FileEntry {
-        path: to_forward_slash(rel_path),
-        size,
-        sha256: sha256_hex,
-        blake3: blake3_hex,
+    Ok(measure(
+        to_forward_slash(rel_path),
+        meta.len(),
         mtime_unix,
-    })
+        &contents,
+    ))
 }
 
 /// Convert a filesystem path (relative, possibly platform-mixed) to the

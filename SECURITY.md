@@ -38,8 +38,11 @@ limits below.
 
 - **Offline verification.** Verification never touches the network. The
   pinned public keys are the only trust anchor.
-- **Three signature suites.** Manifests and ledger genesis/checkpoint records
-  are signed with Ed25519, ML-DSA-65 and SLH-DSA-128s. All three must verify.
+- **Signatures per profile.** With `cnsa2` keys (the default), manifests and
+  ledger genesis/checkpoint records are signed with ML-DSA-87 over SHA-384.
+  With `v1` keys they are signed with Ed25519, ML-DSA-65 and SLH-DSA-128s,
+  and all three must verify. An artifact never verifies against keys of the
+  other profile.
 - **Strict parsing.** Unknown fields and non-UTC timestamps are rejected.
 - **Pinned identity.** The verifier re-derives the signer fingerprint from the
   pinned keys, so a record from another key set is rejected even if its

@@ -14,6 +14,10 @@
 //!   which the strict parser never normalizes away, are unverified no-ops).
 //!
 //! [`crate::testutil::shared_keys`] is reused; keys are generated once.
+//! Every check runs for both formats: v1 (schema 1) and CNSA 2.0 (schema 2).
+//! The last test replays the cargo-fuzz corpus seeds through the same
+//! invariants the fuzz targets assert, so a stable `cargo test` keeps the
+//! targets' assumptions honest even where nightly is not installed.
 
 use super::SuitePublicKeys;
 use super::ledger::{self, LedgerRecord};
@@ -316,7 +320,7 @@ fn ledger_record_mutations_fail_verification() {
 
     // Mutate a signature char in the checkpoint (sig must fail).
     let mut tampered = original.clone();
-    if let Some(s) = &mut tampered[2].signatures {
+    if let Some(crate::wire::SignatureBlock::V1(s)) = &mut tampered[2].signatures {
         let mut chars: Vec<char> = s.ed25519.chars().collect();
         if let Some(c) = chars.last_mut() {
             *c = if *c == 'A' { 'B' } else { 'A' };
@@ -369,4 +373,171 @@ fn xorshift_is_deterministic() {
     for _ in 0..100 {
         assert_eq!(a.next(), b.next());
     }
+}
+
+// ---------------------------------------------------------------------------
+// CNSA 2.0 (schema 2): the same invariants over the v2 formats.
+
+fn fixture_manifest_v2() -> crate::ManifestV2 {
+    let entries = fixture_entries()
+        .into_iter()
+        .map(|e| crate::FileEntryV2 {
+            path: e.path,
+            size: e.size,
+            sha384: "a".repeat(96),
+            mtime_unix: e.mtime_unix,
+        })
+        .collect();
+    crate::ManifestV2::build(
+        "fixture-host",
+        test_scope(),
+        "2027-01-01T00:00:00Z",
+        None,
+        entries,
+        crate::testutil::shared_cnsa_keys(),
+    )
+    .unwrap()
+}
+
+fn fixture_ledger_v2() -> Vec<LedgerRecord> {
+    let keys = crate::testutil::shared_cnsa_keys();
+    let genesis = LedgerRecord::genesis("fixture-ledger", "2027-01-01T00:00:00Z", keys).unwrap();
+    let event = LedgerRecord::event(&genesis, "2027-01-01T00:00:01Z", "scan", "done").unwrap();
+    let checkpoint = LedgerRecord::checkpoint(
+        &event,
+        "2027-01-01T00:00:02Z",
+        "baseline change",
+        "new signed baseline",
+        Some(&"ab".repeat(48)),
+        keys,
+    )
+    .unwrap();
+    vec![genesis, event, checkpoint]
+}
+
+#[test]
+fn mutated_cnsa2_manifest_never_panics_and_never_silently_verifies() {
+    let pubkey = crate::testutil::shared_cnsa_keys().public_key();
+    let original = crate::Baseline::from(fixture_manifest_v2());
+    let original_json = original.to_json_pretty().unwrap();
+    let mut rng = XorShift64::new(0xC5A2_5EED_0000_0002);
+
+    let mut parse_ok = 0usize;
+    let mut parsed_differs = 0usize;
+    for i in 0..250 {
+        let mutated = mutate(original_json.as_bytes(), &mut rng);
+        let text = String::from_utf8_lossy(&mutated);
+        if let Ok(parsed) = crate::Baseline::from_json(&text) {
+            parse_ok += 1;
+            if parsed == original {
+                parsed.verify(&pubkey).unwrap();
+            } else {
+                parsed_differs += 1;
+                assert!(
+                    parsed.verify(&pubkey).is_err(),
+                    "iteration {i}: mutated v2 manifest unexpectedly verified\n  mutated: {text}"
+                );
+            }
+        }
+    }
+    eprintln!("cnsa2 manifest fuzz: parse_ok={parse_ok}, differs={parsed_differs}");
+    assert!(parse_ok > 0, "fuzzer never produced an Ok parse");
+    assert!(
+        parsed_differs > 0,
+        "fuzzer never produced a differing parse"
+    );
+}
+
+#[test]
+fn mutated_cnsa2_ledger_never_panics_and_never_silently_verifies() {
+    let pubkey = crate::testutil::shared_cnsa_keys().public_key();
+    let original_records = fixture_ledger_v2();
+    let original_text = ledger::to_jsonl(&original_records).unwrap();
+    let mut rng = XorShift64::new(0xC5A2_1ED6_E000_0002);
+
+    let mut rejected = 0usize;
+    for i in 0..250 {
+        let mutated = mutate(original_text.as_bytes(), &mut rng);
+        let text = String::from_utf8_lossy(&mutated);
+        // A hash chain cannot see its own tail being cut off: a whole-line
+        // truncation leaves a shorter chain that still verifies. So anything
+        // that verifies must be a prefix of the original, never a change.
+        // Detecting truncation needs the latest hash anchored elsewhere (see
+        // docs/specs/ledger-v2.md).
+        match ledger::verify_chain(&text, &pubkey) {
+            Ok(records) => assert!(
+                original_records.starts_with(&records),
+                "iteration {i}: mutated v2 ledger verified but is not a prefix\n{text}"
+            ),
+            Err(_) => rejected += 1,
+        }
+    }
+    assert!(
+        rejected > 0,
+        "mutation generator never corrupted the ledger"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Corpus replay: the seeds under fuzz/corpus must satisfy the fuzz targets'
+// invariants (parse, round-trip canonically, never verify under unrelated
+// keys of either profile).
+
+fn corpus_files(target: &str) -> Vec<std::path::PathBuf> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fuzz/corpus")
+        .join(target);
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("read {dir:?}: {e}"))
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn corpus_seeds_hold_the_fuzz_target_invariants() {
+    use crate::{Baseline, CnsaKeys, PinnedRef, Profile, SuiteKeys};
+
+    let v1 = SuiteKeys::generate().unwrap().public_keys().unwrap();
+    let cnsa = CnsaKeys::generate().unwrap().public_key();
+    let unrelated = [PinnedRef::from(&v1), PinnedRef::from(&cnsa)];
+
+    let mut profiles = Vec::new();
+    for path in corpus_files("manifest") {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let baseline =
+            Baseline::from_json(&text).unwrap_or_else(|e| panic!("{path:?}: seed must parse: {e}"));
+        baseline
+            .verify_root()
+            .unwrap_or_else(|e| panic!("{path:?}: seed root: {e}"));
+        for keys in unrelated {
+            assert!(baseline.verify(keys).is_err(), "{path:?} verified");
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&baseline.to_json_pretty().unwrap()).unwrap();
+        let reparsed = Baseline::from_json(&crate::to_canonical_string(&value)).unwrap();
+        assert_eq!(baseline, reparsed, "{path:?}: canonical round trip");
+        profiles.push(baseline.profile());
+    }
+    assert!(profiles.contains(&Profile::V1), "no v1 manifest seed");
+    assert!(profiles.contains(&Profile::Cnsa2), "no cnsa2 manifest seed");
+
+    let mut ledger_profiles = Vec::new();
+    for path in corpus_files("ledger") {
+        let text = std::fs::read_to_string(&path).unwrap();
+        for keys in unrelated {
+            assert!(
+                ledger::verify_chain(&text, keys).is_err(),
+                "{path:?} verified"
+            );
+        }
+        let first: LedgerRecord = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        ledger_profiles.push(first.profile().unwrap());
+    }
+    assert!(ledger_profiles.contains(&Profile::V1), "no v1 ledger seed");
+    assert!(
+        ledger_profiles.contains(&Profile::Cnsa2),
+        "no cnsa2 ledger seed"
+    );
 }
