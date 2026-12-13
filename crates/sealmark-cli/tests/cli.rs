@@ -1509,12 +1509,18 @@ fn golden_v1_artifacts_do_not_verify_under_cnsa2_keys() {
     let tmp = TmpDir::new("golden-cross");
     let cnsa = make_keys_profile(&tmp.0, "keys", "cnsa2");
     let dir = golden_v1();
-    failure(
-        "golden manifest, cnsa keys",
-        &verify_baseline(&dir.join("baseline.json"), &cnsa),
+    let out = verify_baseline(&dir.join("baseline.json"), &cnsa);
+    failure("golden manifest, cnsa keys", &out);
+    assert!(
+        out.stderr.contains("manifest uses profile v1"),
+        "{}",
+        out.stderr
     );
-    failure(
-        "golden ledger, cnsa keys",
-        &verify_ledger(&dir.join("audit.ledger"), &cnsa),
+    let out = verify_ledger(&dir.join("audit.ledger"), &cnsa);
+    failure("golden ledger, cnsa keys", &out);
+    assert!(
+        out.stderr.contains("ledger uses profile v1"),
+        "{}",
+        out.stderr
     );
 }
